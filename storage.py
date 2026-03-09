@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import time
+import uuid
 
 import config
 
@@ -18,8 +19,10 @@ def _load() -> list[dict]:
 
 def _save(sessions: list[dict]):
     os.makedirs(os.path.dirname(SESSIONS_FILE), exist_ok=True)
-    with open(SESSIONS_FILE, "w", encoding="utf-8") as f:
+    tmp_path = SESSIONS_FILE + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(sessions, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, SESSIONS_FILE)
 
 
 def _delete_session_files(session: dict):
@@ -48,6 +51,14 @@ def _delete_session_files(session: dict):
         shutil.rmtree(session_dir, ignore_errors=True)
 
 
+def _find_by_id(sessions: list[dict], session_id: str) -> int | None:
+    """Find index of a session by its UUID. Returns None if not found."""
+    for i, s in enumerate(sessions):
+        if s.get("id") == session_id:
+            return i
+    return None
+
+
 def add_session(
     guild_id: int,
     channel_name: str,
@@ -60,6 +71,7 @@ def add_session(
     """Store a completed session's metadata."""
     sessions = _load()
     entry = {
+        "id": str(uuid.uuid4()),
         "guild_id": guild_id,
         "channel_name": channel_name,
         "text_channel_id": text_channel_id,
@@ -74,33 +86,35 @@ def add_session(
     return entry
 
 
-def get_unsent_sessions(guild_id: int) -> list[tuple[int, dict]]:
+def get_unsent_sessions(guild_id: int) -> list[tuple[str, dict]]:
     """Get unsent sessions for a guild within retention period.
 
-    Returns list of (index, session) tuples.
+    Returns list of (session_id, session) tuples.
     """
     sessions = _load()
     cutoff = time.time() - (RETENTION_DAYS * 86400)
     results = []
-    for i, s in enumerate(sessions):
+    for s in sessions:
         if s["guild_id"] == guild_id and not s["sent"] and s["end_time"] >= cutoff:
-            results.append((i, s))
+            results.append((s["id"], s))
     return results
 
 
-def mark_sent(session_index: int):
-    """Mark a session as sent by its internal index."""
+def mark_sent(session_id: str):
+    """Mark a session as sent by its UUID."""
     sessions = _load()
-    if 0 <= session_index < len(sessions):
-        sessions[session_index]["sent"] = True
+    idx = _find_by_id(sessions, session_id)
+    if idx is not None:
+        sessions[idx]["sent"] = True
         _save(sessions)
 
 
-def delete_session(session_index: int):
-    """Delete a single session by its internal index, including all files."""
+def delete_session(session_id: str):
+    """Delete a single session by its UUID, including all files."""
     sessions = _load()
-    if 0 <= session_index < len(sessions):
-        s = sessions.pop(session_index)
+    idx = _find_by_id(sessions, session_id)
+    if idx is not None:
+        s = sessions.pop(idx)
         _delete_session_files(s)
         _save(sessions)
 

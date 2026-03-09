@@ -125,11 +125,12 @@ class MultiUserWaveSink(AudioSink):
     SAMPLE_WIDTH = 2  # 16-bit
     SAMPLING_RATE = 48000
 
-    def __init__(self, output_dir: str, ignored_user_ids: set[int] | None = None):
+    def __init__(self, output_dir: str, ignored_user_ids: set[int] | None = None, on_audio_callback=None):
         super().__init__()
         self.output_dir = output_dir
         os.makedirs(output_dir, exist_ok=True)
         self._ignored_user_ids = ignored_user_ids or set()
+        self._on_audio_callback = on_audio_callback
         # user_id -> wave.Wave_write
         self._writers: dict[int, wave.Wave_write] = {}
         self._paths: dict[int, str] = {}
@@ -182,6 +183,8 @@ class MultiUserWaveSink(AudioSink):
         if user.id in self._ignored_user_ids:
             return
         self._has_data = True
+        if self._on_audio_callback:
+            self._on_audio_callback()
         writer = self._get_writer(user.id)
         writer.writeframes(data.pcm)
 
@@ -353,7 +356,8 @@ class LiveTranscriptBuffer:
             self.segments.clear()
 
     def __len__(self):
-        return len(self.segments)
+        with self._lock:
+            return len(self.segments)
 
 
 def _format_ts(seconds: float) -> str:
@@ -401,16 +405,19 @@ class RecordingSession:
             segment_name,
         )
 
+    def _update_last_audio_time(self):
+        self.last_audio_time = time.time()
+
     def start(self):
         """Start recording with a per-user WAV sink and live transcription."""
         output_dir = self._make_output_dir(f"segment_{self._segment_count}")
-        self._sink = MultiUserWaveSink(output_dir, ignored_user_ids=self._ignored_user_ids)
+        self._sink = MultiUserWaveSink(output_dir, ignored_user_ids=self._ignored_user_ids, on_audio_callback=self._update_last_audio_time)
         self.voice_client.listen(self._sink)
         # Patch the reader to add DAVE decryption
         if self.voice_client._reader:
             _patch_reader_for_dave(self.voice_client._reader, self.voice_client)
         # Start background live transcription
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         self._live_task = loop.create_task(self._live_transcribe_loop())
 
     async def _live_transcribe_loop(self):
@@ -448,7 +455,7 @@ class RecordingSession:
                         self.transcript.append(new_segments)
                         for seg in new_segments:
                             ts = _format_ts(seg["start"])
-                            print(f"[LIVE-TX] [{ts}] {seg['user']}: {seg['text']}")
+                            log.info("[LIVE-TX] [%s] %s: %s", ts, seg["user"], seg["text"])
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -474,7 +481,7 @@ class RecordingSession:
             "text": text,
         }])
         ts = _format_ts(session_offset)
-        print(f"[LIVE-TX] [{ts}] 💬 {user_name}: {text}")
+        log.info("[LIVE-TX] [%s] 💬 %s: %s", ts, user_name, text)
 
     def peek(self) -> tuple[dict[int, str], float, float]:
         """Get a snapshot of current audio for preview without cutting.
@@ -503,7 +510,7 @@ class RecordingSession:
         # Restart recording immediately
         self.segment_start_time = time.time()
         output_dir = self._make_output_dir(f"segment_{self._segment_count}")
-        self._sink = MultiUserWaveSink(output_dir, ignored_user_ids=self._ignored_user_ids)
+        self._sink = MultiUserWaveSink(output_dir, ignored_user_ids=self._ignored_user_ids, on_audio_callback=self._update_last_audio_time)
         self.voice_client.listen(self._sink)
         # Re-apply DAVE patch for new reader
         if self.voice_client._reader:
@@ -544,7 +551,7 @@ class RecordingSession:
             self.transcript.append(new_segments)
             for seg in new_segments:
                 ts = _format_ts(seg["start"])
-                print(f"[LIVE-TX] [{ts}] {seg['user']}: {seg['text']}")
+                log.info("[LIVE-TX] [%s] %s: %s", ts, seg["user"], seg["text"])
 
     def stop(self) -> tuple[dict[int, str], float, float]:
         """Stop recording permanently and save WAV files.

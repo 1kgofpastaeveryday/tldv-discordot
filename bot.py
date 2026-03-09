@@ -136,6 +136,18 @@ def save_transcript(guild_id: int, session_start: float, segment_name: str, text
     return path
 
 
+def _cleanup_segment_dirs(guild_id: int, session_start_time: float):
+    """Remove segment_* subdirectories (WAV files), keeping transcripts."""
+    session_dir = os.path.join(
+        config.RECORDINGS_DIR, str(guild_id), f"session_{int(session_start_time)}"
+    )
+    if os.path.isdir(session_dir):
+        for entry in os.listdir(session_dir):
+            entry_path = os.path.join(session_dir, entry)
+            if os.path.isdir(entry_path) and entry.startswith("segment_"):
+                shutil.rmtree(entry_path, ignore_errors=True)
+
+
 async def finalize_session(bot: commands.Bot, guild_id: int):
     """Stop recording, disconnect immediately, then transcribe in background."""
     session = active_sessions.pop(guild_id, None)
@@ -161,37 +173,35 @@ async def finalize_session(bot: commands.Bot, guild_id: int):
     if text_channel:
         await text_channel.send("切断しました。バックグラウンドで文字起こし中...")
 
-    all_segments, participants = await transcribe_wavs(bot, guild_id, wav_files, session.initial_prompt)
-    transcript_text = build_transcript(all_segments)
-    transcript_path = save_transcript(
-        guild_id, session.start_time, f"final_{int(seg_start)}", transcript_text,
-    )
-
-    storage.add_session(
-        guild_id=guild_id,
-        channel_name=session.channel.name,
-        text_channel_id=session.text_channel_id,
-        transcript_path=transcript_path,
-        start_time=seg_start,
-        end_time=seg_end,
-        participants=participants,
-    )
-    storage.cleanup_old()
-
-    # Clean up WAV segment directories (transcript is saved separately)
-    session_dir = os.path.join(
-        config.RECORDINGS_DIR, str(guild_id), f"session_{int(session.start_time)}"
-    )
-    if os.path.isdir(session_dir):
-        for entry in os.listdir(session_dir):
-            entry_path = os.path.join(session_dir, entry)
-            if os.path.isdir(entry_path) and entry.startswith("segment_"):
-                shutil.rmtree(entry_path, ignore_errors=True)
-
-    if text_channel:
-        await text_channel.send(
-            "文字起こし完了。`/tldv-log` から、直近3日以内のログを閲覧できます。"
+    try:
+        all_segments, participants = await transcribe_wavs(bot, guild_id, wav_files, session.initial_prompt)
+        transcript_text = build_transcript(all_segments)
+        transcript_path = save_transcript(
+            guild_id, session.start_time, f"final_{int(seg_start)}", transcript_text,
         )
+
+        storage.add_session(
+            guild_id=guild_id,
+            channel_name=session.channel.name,
+            text_channel_id=session.text_channel_id,
+            transcript_path=transcript_path,
+            start_time=seg_start,
+            end_time=seg_end,
+            participants=participants,
+        )
+        storage.cleanup_old()
+
+        # Clean up WAV segment directories (transcript is saved separately)
+        _cleanup_segment_dirs(guild_id, session.start_time)
+
+        if text_channel:
+            await text_channel.send(
+                "文字起こし完了。`/tldv-log` から、直近3日以内のログを閲覧できます。"
+            )
+    except Exception as e:
+        log.error("Transcription failed during finalize: %s", e, exc_info=True)
+        if text_channel:
+            await text_channel.send(f"文字起こし中にエラーが発生しました: {e}")
 
 
 DISCORD_FILE_SIZE_LIMIT = 8 * 1024 * 1024  # 8MB (safe limit for non-boosted servers)
@@ -450,7 +460,7 @@ def create_bot() -> commands.Bot:
             color=discord.Color.blue(),
         )
 
-        for display_num, (idx, s) in enumerate(unsent, start=1):
+        for display_num, (sid, s) in enumerate(unsent, start=1):
             start_str = format_datetime(s["start_time"])
             end_str = format_datetime(s["end_time"])
             duration_min = int((s["end_time"] - s["start_time"]) / 60)
@@ -525,22 +535,17 @@ def create_bot() -> commands.Bot:
             )
             unsent = storage.get_unsent_sessions(guild_id)
             if unsent:
-                last_idx = unsent[-1][0]
-                storage.mark_sent(last_idx)
+                last_sid = unsent[-1][0]
+                storage.mark_sent(last_sid)
 
             # Clean up old segment WAVs BEFORE cutting (so we don't delete the new segment)
-            session_dir = os.path.join(
-                config.RECORDINGS_DIR, str(guild_id), f"session_{int(session.start_time)}"
-            )
-            if os.path.isdir(session_dir):
-                for entry in os.listdir(session_dir):
-                    entry_path = os.path.join(session_dir, entry)
-                    if os.path.isdir(entry_path) and entry.startswith("segment_"):
-                        shutil.rmtree(entry_path, ignore_errors=True)
+            _cleanup_segment_dirs(guild_id, session.start_time)
 
             # Clear buffer and cut segment for fresh start
             session.transcript.clear()
-            session.cut()
+            if not wav_files:
+                # Only cut if we didn't already cut above (live path)
+                session.cut()
 
             await interaction.followup.send("✅ 送信完了！録音は継続中。")
             return
@@ -559,7 +564,7 @@ def create_bot() -> commands.Bot:
             )
             return
 
-        idx, session_data = unsent[num - 1]
+        sid, session_data = unsent[num - 1]
         transcript_path = session_data["transcript_path"]
 
         if not os.path.exists(transcript_path):
@@ -574,7 +579,7 @@ def create_bot() -> commands.Bot:
         call_time_str = format_datetime(session_data["start_time"])
         await send_to_katala(interaction.channel, transcript_text, call_time_str, session_data["channel_name"], interaction.user)
 
-        storage.mark_sent(idx)
+        storage.mark_sent(sid)
         await interaction.followup.send("✅ 送信完了！")
 
     @bot.tree.command(name="tldv-show", description="文字起こし結果を表示します（katalaに送信しません）")
@@ -627,7 +632,7 @@ def create_bot() -> commands.Bot:
                 )
                 return
 
-            idx, session_data = sessions[num - 1]
+            sid, session_data = sessions[num - 1]
             transcript_path = session_data["transcript_path"]
 
             if not os.path.exists(transcript_path):
@@ -666,10 +671,10 @@ def create_bot() -> commands.Bot:
             )
             return
 
-        idx, session_data = unsent[num - 1]
+        sid, session_data = unsent[num - 1]
         channel_name = session_data["channel_name"]
         start_str = format_datetime(session_data["start_time"])
-        storage.delete_session(idx)
+        storage.delete_session(sid)
         await interaction.response.send_message(
             f"🗑️ #{num}（{channel_name} {start_str}）を削除しました。"
         )
