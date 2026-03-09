@@ -15,5 +15,5 @@ WHISPER_LANGUAGE = "ja"  # None for auto-detect
 RECORDINGS_DIR = "recordings"
 
 # Discord settings
-GUILD_ID = GUILD_ID_PLACEHOLDER
-KATALA_BOT_ID = KATALA_BOT_ID_PLACEHOLDER
+GUILD_ID = int(os.getenv("GUILD_ID", "0"))
+KATALA_BOT_ID = int(os.getenv("KATALA_BOT_ID", "0"))

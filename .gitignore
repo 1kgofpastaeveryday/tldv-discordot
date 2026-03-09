@@ -1,7 +1,13 @@
 .env
+.env.local
 __pycache__/
 *.pyc
 recordings/
 .letta/
 .venv/
 .claude/
+guild_ids.txt
+*.pem
+*.key
+.DS_Store
+Thumbs.db
