@@ -1,250 +1,217 @@
 # tldv-discordot Design Document
 
-## Current State (as-is)
+## Overview
 
-### Overview
+Discord voice channel recorder bot. Joins a VC, records per-user audio, transcribes incrementally via Whisper (faster-whisper, GPU), and optionally sends summaries to Katala bot.
 
-Discord voice channel recorder bot. Joins a VC, records per-user audio, transcribes via Whisper, and optionally sends summaries to Katala bot.
-
-### Architecture
+## Architecture
 
 ```
-┌─────────────┐     ┌──────────────────┐     ┌──────────────┐     ┌───────────┐
-│  Discord VC │────▶│ RecordingSession  │────▶│  Whisper ASR  │────▶│  storage   │
-│  (voice)    │     │  + DAVE decrypt   │     │ (batch, GPU)  │     │  (JSON)    │
-└─────────────┘     └──────────────────┘     └──────────────┘     └───────────┘
-                           │                         │
-                    per-user WAV files         transcript text
-                    (disk, continuous)         (on cut/stop only)
+[Discord VC Audio Stream]
+    │
+    ▼
+MultiUserWaveSink.write()           ← called per-packet from voice_recv thread
+    │
+    ├──▶ [WAV files on disk]        ← full recording per user (continuous)
+    │
+    ├──▶ [In-memory PCM buffers]    ← per-user bytearray, grows during call
+    │         │
+    │         └──▶ VAD (RMS-based)  ← detects utterance boundaries
+    │                   │
+    │                   ▼
+    │         get_new_chunk_files()  ← exports completed utterances as temp WAVs
+    │                   │
+    │                   ▼  (background task, every 2s polling)
+    │         transcriber.transcribe(chunk)
+    │                   │
+    │                   ▼
+    │         LiveTranscriptBuffer  ← append-only, in-memory, thread-safe
+    │                   │
+    │                   ├──▶ Console log (new segments as they arrive)
+    │                   ├──▶ /tldv-show reads from this buffer
+    │                   └──▶ /tldv-send reads from this buffer
+    │
+    └──▶ [DAVE E2EE decryption]     ← monkey-patched into voice_recv reader
 ```
 
-### Files
+## Files
 
 | File | Responsibility |
 |------|---------------|
-| `bot.py` | Discord bot, slash commands, session lifecycle |
-| `recorder.py` | Voice capture (DAVE patch, WAV sink, session state) |
-| `transcriber.py` | Whisper model loading + transcription |
-| `storage.py` | Session metadata persistence (JSON file) |
-| `config.py` | Environment and constants |
+| `bot.py` | Discord bot, slash commands, session lifecycle, Whisper prompt building |
+| `recorder.py` | Voice capture (DAVE patch, WAV sink, PCM buffers, VAD, live transcript buffer, session state) |
+| `transcriber.py` | Whisper model loading + transcription, hallucination filtering |
+| `storage.py` | Session metadata persistence (JSON file, 3-day retention) |
+| `config.py` | Environment variables (.env) and constants |
 
-### Data Flow
+## Commands
 
-```
-[VC Audio Stream]
-    │
-    ▼
-MultiUserWaveSink.write()        ← called per-packet, per-user
-    │                               writes raw PCM to per-user WAV files
-    ▼
-[WAV files on disk]              ← recordings/{guild}/{session}/segment_N/user_{id}.wav
-    │
-    │  (triggered by cut() or stop())
-    ▼
-transcriber.transcribe()         ← batch process: entire WAV → segments
-    │
-    ▼
-build_transcript()               ← format as "[MM:SS] User: text"
-    │
-    ▼
-storage.add_session()            ← save metadata + transcript path to sessions.json
-```
+| Command | Action |
+|---------|--------|
+| `/tldv-join` | Connect to VC, start recording + live transcription |
+| `/tldv-leave` | Stop recording, flush remaining speech, transcribe, disconnect |
+| `/tldv-send` | Send current live transcript to Katala, clear buffer, cut segment (recording continues) |
+| `/tldv-send [num]` | Send stored transcript from log to Katala |
+| `/tldv-show` | Preview current live transcript (non-destructive, no cut) |
+| `/tldv-show [num]` | Display stored transcript from log |
+| `/tldv-log` | List unsent transcripts (last 3 days) |
+| `/tldv-delete [num]` | Delete a transcript by log number |
+| `/delete-all-tldv-log` | Delete all unsent transcripts for this guild |
+| `!leave` | Text command fallback for `/tldv-leave` |
 
-### Commands
-
-| Command | Trigger | Action |
-|---------|---------|--------|
-| `/tldv-join` | User in VC | Connect to VC, start recording |
-| `/tldv-leave` | Any time | Stop recording, transcribe, disconnect |
-| `/tldv-send` | No arg | Cut current segment → transcribe → send to Katala |
-| `/tldv-send [num]` | With arg | Send stored transcript from log to Katala |
-| `/tldv-show` | No arg | Cut current segment → transcribe → display in chat |
-| `/tldv-show [num]` | With arg | Display stored transcript from log |
-| `/tldv-log` | Any time | List unsent transcripts (last 3 days) |
-| `!leave` | Text fallback | Same as `/tldv-leave` |
-
-### Session Lifecycle
+## Session Lifecycle
 
 ```
 /tldv-join
     │
     ▼
 RecordingSession created
-    │  ← audio packets flowing, WAV files growing
+    │  ← DAVE patch applied to voice_recv reader
+    │  ← _live_transcribe_loop started as background asyncio task
     │
-    ├──── /tldv-send (no arg) ─────▶ cut() → transcribe → Katala
-    │     (recording continues)         creates new segment, restarts sink
+    │  ┌─── _live_transcribe_loop (every 2s) ──────────┐
+    │  │  get_new_chunk_files()                         │
+    │  │    → only returns chunks for completed         │
+    │  │      utterances (silence > 1.5s)               │
+    │  │  transcribe each chunk via asyncio.to_thread   │
+    │  │  append results to LiveTranscriptBuffer        │
+    │  │  log new segments to console                   │
+    │  └────────────────────────────────────────────────┘
     │
-    ├──── /tldv-show (no arg) ─────▶ cut() → transcribe → display
-    │     (recording continues)         creates new segment, restarts sink
+    ├──── /tldv-show ──────▶ read live buffer → display as txt file
+    │     (no side effects)    falls back to peek+transcribe if buffer empty
+    │
+    ├──── /tldv-send ──────▶ read live buffer → send to Katala
+    │     (recording continues)  save to storage, mark sent, clear buffer, cut segment
+    │                            falls back to cut+transcribe if buffer empty
+    │
+    ├──── on_message ──────▶ text chat captured into live buffer as "💬 User: text"
+    │     (during recording)
     │
     ▼
-/tldv-leave  OR  silence timeout  OR  all users left
+/tldv-leave  OR  silence timeout (60min)  OR  all users left VC
     │
     ▼
-stop() → transcribe → storage → disconnect
+flush_live_transcript()  ← transcribe any in-progress speech
+stop()                   ← cancel live task, close WAV writers
+disconnect from VC
+transcribe full WAV files (batch)  ← fallback for completeness
+save transcript + metadata to storage
+cleanup segment directories
 ```
 
-### Segment Model
+## Segment Model
 
-Each `cut()` or `stop()` creates a segment:
-- Flushes current WAV files
-- Creates a new segment directory
-- Restarts the audio sink for the next segment
-- Each segment is independently transcribed
+Each `cut()` or `stop()` creates a segment on disk:
 
 ```
 recordings/
   {guild_id}/
     session_{timestamp}/
-      segment_0/          ← first segment (from join until first cut)
+      segment_0/                    ← first segment (join → first cut)
         user_123.wav
         user_456.wav
-      segment_1/          ← second segment (after first cut)
+      segment_1/                    ← second segment (after first cut)
         user_123.wav
       transcript_cut_1741234567.txt
       transcript_final_1741234999.txt
 ```
 
----
+`cut()` stops the current sink, closes WAV writers, creates a new segment directory, and restarts recording with a fresh sink. The DAVE patch is re-applied to the new reader.
 
-## Problems in Current Design
+## Live Transcription Pipeline
 
-### 1. No live transcript — "fire and forget" until cut/stop
+### Utterance-Based Chunking (VAD)
 
-Audio is recorded continuously but transcription only happens when explicitly triggered.
-There is no way to see what's being said during a call without cutting a segment.
+Instead of fixed-interval chunking, audio is chunked based on speech activity:
 
-**Impact**: No real-time observability. Operator can't see if recording is working until they run `/tldv-show`.
-
-### 2. Three separate transcript paths that don't share state
-
-- `/tldv-send` (no arg): `cut() → transcribe → send to Katala + save`
-- `/tldv-show` (no arg): `cut() → transcribe → display + save`
-- `finalize_session`: `stop() → transcribe → save`
-
-Each creates its own segment + transcription. If user runs `/tldv-show` then `/tldv-send`, they get two separate cuts — not the same transcript shown and then sent.
-
-**Impact**: Confusing UX. "Show then send" workflow requires two separate transcriptions of different audio chunks.
-
-### 3. VAD code added but disconnected from transcription
-
-`MultiUserWaveSink` has RMS-based voice activity detection that logs start/stop speaking.
-This doesn't feed into any transcript pipeline — it's purely console noise.
-
-### 4. DAVE monkey-patch is fragile
-
-`_patch_reader_for_dave()` replaces internal discord.py socket listeners.
-Depends on private APIs (`_connection`, `_reader`, `_ssrc_to_id`, `_get_id_from_ssrc`).
-Any discord.py update can silently break this.
-
-### 5. Slash command deregistration bug (unresolved)
-
-After joining VC, slash commands sometimes disappear from Discord entirely.
-Root cause not confirmed. Diagnostic code accidentally masked the issue.
-Workaround: `!leave` text command as fallback.
-
----
-
-## Proposed Architecture (to-be)
-
-### Core Change: Live Transcript Buffer
-
-Instead of "record WAV → cut → batch transcribe", maintain a **rolling transcript buffer** that is incrementally updated during the call.
-
-```
-[VC Audio Stream]
-    │
-    ▼
-MultiUserWaveSink.write()
-    │
-    ├──▶ [WAV files]          ← full recording (unchanged)
-    │
-    └──▶ [Chunk accumulator]  ← per-user, ~30s rolling chunks
-              │
-              ▼  (background task, every ~30s)
-         transcriber.transcribe(chunk)
-              │
-              ▼
-         LiveTranscriptBuffer   ← append-only, in-memory
-              │
-              ├──▶ Console output (new segments only)
-              ├──▶ /tldv-show reads from this buffer
-              └──▶ /tldv-send reads from this buffer
-```
+1. `MultiUserWaveSink.write()` receives PCM packets from voice_recv thread
+2. RMS is calculated per packet; threshold = 300 (16-bit PCM scale)
+3. When RMS exceeds threshold → user marked as speaking
+4. When silence exceeds 1.5s → user marked as stopped; `_utterance_end` set to current buffer position
+5. `_live_transcribe_loop` polls `get_new_chunk_files()` every 2s
+6. `get_new_chunk_files()` exports completed utterances as temp WAV files
+7. Chunks below RMS threshold or shorter than ~0.5s are discarded (noise filter)
 
 ### LiveTranscriptBuffer
 
 ```python
 class LiveTranscriptBuffer:
-    """Append-only transcript that grows during a call."""
-    segments: list[dict]         # [{"start": float, "end": float, "user": str, "text": str}]
-    last_flush_time: float       # timestamp of last transcription
+    """Append-only transcript that grows during a call. Thread-safe."""
+    segments: list[dict]    # [{"start": float, "end": float, "user": str, "text": str}]
 
-    def append(self, new_segments: list[dict])
-    def get_text(self, since: float = 0) -> str    # formatted transcript
-    def get_all_text(self) -> str                   # full transcript
-    def save(self, path: str)                       # persist to file
+    def append(self, new_segments)  # add + sort by start time
+    def get_text(self) -> str       # formatted "[MM:SS] User: text"
+    def get_participants() -> list  # unique speaker names
+    def clear()                     # reset for next segment
+    def __len__()                   # number of segments
 ```
 
-### Revised Command Behavior
+Timestamps in segments are relative to session start: `chunk_wall_time - session.start_time`.
 
-| Command | New Behavior |
-|---------|-------------|
-| `/tldv-show` (no arg) | Show current live buffer content (no cut needed) |
-| `/tldv-show [num]` | Show stored transcript from log (unchanged) |
-| `/tldv-send` (no arg) | Send current live buffer to Katala, mark as sent, reset buffer |
-| `/tldv-send [num]` | Send stored transcript (unchanged) |
-| `/tldv-leave` | Flush final chunk, save full transcript, disconnect |
+### Whisper Configuration
 
-### Key Differences
+- Model: `large-v3-turbo` (CTranslate2 via faster-whisper)
+- Device: CUDA, float16
+- Language: Japanese (hardcoded)
+- `condition_on_previous_text=False` — prevents hallucination loops on short chunks
+- `vad_filter=False` — upstream VAD handles chunking instead
+- `no_speech_threshold=0.6`
+- `initial_prompt` — built from VC member display names + domain vocabulary hints (capped at 250 chars)
+- Known hallucination phrases are filtered post-transcription (e.g., "ご視聴ありがとうございました")
 
-1. **`/tldv-show` no longer cuts the recording** — it reads from the live buffer
-2. **`/tldv-send` reads the same buffer** — "show then send" shows and sends the same text
-3. **Console gets incremental updates** — new transcript lines printed as they're recognized
-4. **`cut()` is eliminated for user-facing commands** — only used internally by the periodic transcription task
+## DAVE E2EE Decryption
 
-### Revised Session Lifecycle
+Discord's DAVE (Discord Audio Video Encryption) adds an E2EE layer on top of the standard transport encryption (xsalsa/aead). The voice_recv extension handles transport decryption but not DAVE.
 
+`_patch_reader_for_dave()` monkey-patches the AudioReader's socket callback to insert DAVE decryption between transport decryption and Opus decoding. This depends on private APIs:
+- `voice_client._connection`
+- `voice_client._reader`
+- `voice_client._ssrc_to_id`
+- `voice_client._get_id_from_ssrc`
+- `dave_session.decrypt()`
+
+Uses the `davey` library for DAVE protocol handling.
+
+**Fragility**: Any discord.py or voice_recv update can silently break this. The patch logs diagnostics for the first 5 packets only.
+
+## Storage
+
+`sessions.json` in `recordings/` directory. Each entry:
+
+```json
+{
+  "id": "uuid",
+  "guild_id": 123,
+  "channel_name": "General",
+  "text_channel_id": 456,
+  "transcript_path": "recordings/123/session_.../transcript_final_....txt",
+  "start_time": 1741234567.0,
+  "end_time": 1741234999.0,
+  "participants": ["Alice", "Bob"],
+  "sent": false
+}
 ```
-/tldv-join
-    │
-    ▼
-RecordingSession created
-    │
-    │  ┌─── background task (every ~30s) ───┐
-    │  │  read new audio chunks              │
-    │  │  transcribe                         │
-    │  │  append to LiveTranscriptBuffer     │
-    │  │  print new lines to console         │
-    │  └─────────────────────────────────────┘
-    │
-    ├──── /tldv-show ──────▶ read buffer → display (no side effects)
-    │
-    ├──── /tldv-send ──────▶ read buffer → send to Katala
-    │                        save to storage, mark sent, reset buffer
-    │
-    ▼
-/tldv-leave
-    │
-    ▼
-flush final chunk → transcribe remainder → merge into buffer
-save full transcript → storage → disconnect
-```
 
-### Implementation Steps
+- Atomic writes via `os.replace` (temp file → rename)
+- 3-day retention; `cleanup_old()` deletes expired sessions + their files
+- `_delete_session_files()` walks up from transcript path to find and remove the `session_*` directory
 
-1. **Add LiveTranscriptBuffer class** to `recorder.py`
-2. **Add chunk accumulator** to `MultiUserWaveSink` — periodically export intermediate WAVs without stopping the main recording
-3. **Add periodic transcription task** to `RecordingSession` — runs every ~30s, transcribes new chunks, appends to buffer, prints to console
-4. **Refactor `/tldv-show`** — read from buffer instead of cut+transcribe
-5. **Refactor `/tldv-send`** — read from buffer instead of cut+transcribe
-6. **Remove VAD code** from `MultiUserWaveSink` (replaced by actual transcript)
-7. **Keep `cut()`/`stop()`** internally for the chunk accumulator, but don't expose to commands
+## Known Issues and Limitations
 
-### Open Questions
+### Confirmed Bugs (see CODE_REVIEW.md for details)
 
-- **Chunk overlap**: Should consecutive 30s chunks overlap by a few seconds to avoid cutting words? (Whisper handles this reasonably with VAD filter, probably fine without)
-- **GPU contention**: Periodic transcription runs on GPU. If user triggers `/tldv-send` while a periodic task is running, do we queue or skip? (Simplest: use an asyncio.Lock)
-- **Buffer reset on send**: After `/tldv-send`, should the buffer clear and start fresh, or keep accumulating? (Propose: clear + start new segment in storage)
-- **Memory**: For very long calls (hours), the buffer grows. Acceptable for text — a 2-hour call might produce ~50KB of transcript text.
+1. **`/tldv-send` live path crashes** — `wav_files` referenced before assignment after the live/fallback branch split (`bot.py:546`)
+2. **PCM buffers grow unbounded** — `_pcm_buffers` only appends, never trims; ~11 MB/min/user (`recorder.py:196`)
+3. **Concurrent Whisper calls** — `_live_transcribe_loop` not properly cancelled before `flush_live_transcript`; `WhisperModel` is not thread-safe (`recorder.py:566`, `bot.py:159`)
+4. **Storage race condition** — no lock on JSON read-modify-write; concurrent async operations can lose data (`storage.py`)
+5. **`mark_sent` fragile indexing** — uses tail of unsent list instead of returned UUID (`bot.py:536`)
+
+### Architectural Limitations
+
+- **DAVE patch fragility** — depends on private discord.py internals; may break on library updates
+- **Single-guild design** — `config.GUILD_ID` is a single value; slash commands synced to one guild only
+- **No Whisper concurrency guard** — no `asyncio.Lock` preventing simultaneous GPU inference calls
+- **Timestamp drift** — after `cut()`, `segment_start_time` diverges from `start_time`; live transcript timestamps use session-relative origin but storage uses segment-relative start
+- **Peek causes duplicates** — `peek_files()` doesn't advance `_transcribed_offset`, so live transcription re-processes overlapping audio
+- **Speech loss on quick stop** — `cut()` creates a new sink; speech buffered in the old sink but not yet silence-timed-out is lost if session is immediately stopped
