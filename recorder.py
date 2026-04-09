@@ -32,13 +32,17 @@ def _patch_reader_for_dave(reader, voice_client):
     Opus decoding. This patches the reader's callback to insert DAVE
     decryption between transport decryption and the rest of the pipeline.
     """
-    dave_session = voice_client._connection.dave_session
-    if dave_session is None:
+    if voice_client._connection.dave_session is None:
         log.debug("No DAVE session, skipping DAVE patch")
         return
 
     original_callback = reader.callback
     _log_counter = [0]
+    # Per-user drop counters for diagnosing which users are affected
+    _drop_no_user: dict[int, int] = {}   # ssrc -> count (no user_id mapping)
+    _drop_decrypt_none: dict[int, int] = {}  # user_id -> count (DAVE returned None)
+    _drop_decrypt_err: dict[int, int] = {}   # user_id -> count (DAVE exception)
+    _DROP_LOG_INTERVAL = 50  # log a warning every N drops per user
 
     def patched_callback(packet_data: bytes) -> None:
         try:
@@ -48,6 +52,12 @@ def _patch_reader_for_dave(reader, voice_client):
 
                 # DAVE decryption: need user_id from SSRC mapping
                 user_id = voice_client._get_id_from_ssrc(packet.ssrc)
+
+                # Read dave_session fresh each packet: DAVE epoch transitions
+                # (triggered by VC membership changes) swap out the session
+                # object on the connection; a stale captured reference would
+                # use outdated per-sender keys and fail to decrypt.
+                dave_session = voice_client._connection.dave_session
 
                 # Log diagnostics for first 5 packets only
                 _log_counter[0] += 1
@@ -69,16 +79,43 @@ def _patch_reader_for_dave(reader, voice_client):
                         if decrypted is not None:
                             packet.decrypted_data = decrypted
                         else:
-                            if _log_counter[0] <= 5:
-                                log.debug("[DAVE] decrypt returned None, dropping")
+                            n = _drop_decrypt_none.get(user_id, 0) + 1
+                            _drop_decrypt_none[user_id] = n
+                            if n == 1 or n % _DROP_LOG_INTERVAL == 0:
+                                log.warning(
+                                    "[DAVE] decrypt returned None for user_id=%s (drop #%d) — DAVE key exchange may be incomplete",
+                                    user_id, n,
+                                )
                             return  # Drop packet if DAVE can't decrypt
                     except Exception as e:
-                        if _log_counter[0] <= 5:
-                            log.debug("[DAVE] decrypt exception: %s", e)
-                        return  # Drop packet on DAVE error
+                        if "UnencryptedWhenPassthroughDisabled" in str(e):
+                            # Packet is not DAVE-encrypted (client doesn't support DAVE
+                            # or server has E2EE disabled). Use transport-decrypted data as-is.
+                            n = _drop_decrypt_err.get(user_id, 0) + 1
+                            _drop_decrypt_err[user_id] = n
+                            if n == 1:
+                                log.info(
+                                    "[DAVE] user_id=%s is sending unencrypted audio (no DAVE) — passing through",
+                                    user_id,
+                                )
+                            # Fall through: packet.decrypted_data already has transport-decrypted Opus
+                        else:
+                            n = _drop_decrypt_err.get(user_id, 0) + 1
+                            _drop_decrypt_err[user_id] = n
+                            if n == 1 or n % _DROP_LOG_INTERVAL == 0:
+                                log.warning(
+                                    "[DAVE] decrypt exception for user_id=%s (drop #%d): %s",
+                                    user_id, n, e,
+                                )
+                            return  # Drop packet on other DAVE errors
                 elif user_id is None:
-                    if _log_counter[0] <= 5:
-                        log.debug("[DAVE] No user_id for ssrc %s, dropping", packet.ssrc)
+                    n = _drop_no_user.get(packet.ssrc, 0) + 1
+                    _drop_no_user[packet.ssrc] = n
+                    if n == 1 or n % _DROP_LOG_INTERVAL == 0:
+                        log.warning(
+                            "[DAVE] No user_id for ssrc=%s (drop #%d) — SSRC mapping not yet established",
+                            packet.ssrc, n,
+                        )
                     return  # Drop packet if we can't identify the user for DAVE
 
                 ssrc = packet.ssrc
@@ -265,7 +302,6 @@ class MultiUserWaveSink(AudioSink):
                     continue
 
                 chunk_start_time = self._chunk_first_frame_wall.get(uid, 0)
-                self._transcribed_offset[uid] = end
                 del self._utterance_end[uid]
                 self._chunk_frame_recorded[uid] = False
 
@@ -277,6 +313,13 @@ class MultiUserWaveSink(AudioSink):
                     w.setframerate(self.SAMPLING_RATE)
                     w.writeframes(bytes(new_pcm))
                 result[uid] = (path, chunk_start_time)
+
+                # Trim processed PCM to prevent unbounded memory growth during long sessions.
+                # At 48kHz stereo 16-bit, this buffer grows ~11.5MB/min/user.
+                # After 1 hour with 3 users: ~2GB of RAM just for PCM buffers.
+                self._pcm_buffers[uid] = bytearray(self._pcm_buffers[uid][end:])
+                self._transcribed_offset[uid] = 0
+
         return result
 
     def flush_remaining_chunks(self) -> dict[int, tuple[str, float]]:
@@ -350,6 +393,12 @@ class LiveTranscriptBuffer:
     def get_participants(self) -> list[str]:
         with self._lock:
             return list({seg["user"] for seg in self.segments})
+
+    def add_memo(self, text: str, offset_seconds: float):
+        """Insert a memo marker at the given session time offset."""
+        with self._lock:
+            self.segments.append({"start": offset_seconds, "end": offset_seconds, "user": "📌 メモ", "text": text})
+            self.segments.sort(key=lambda s: s["start"])
 
     def clear(self):
         with self._lock:
@@ -519,8 +568,23 @@ class RecordingSession:
         log.debug("Segment cut: segment_%d, %d users", self._segment_count - 1, len(wav_files))
         return wav_files, segment_start, segment_end
 
-    async def flush_live_transcript(self):
-        """Transcribe any remaining in-progress speech that didn't hit silence timeout."""
+    async def flush_live_transcript(self, stop_loop: bool = False):
+        """Transcribe any remaining in-progress speech that didn't hit silence timeout.
+
+        Args:
+            stop_loop: If True, cancel the live transcription task first so it
+                       cannot consume chunks concurrently with this flush.
+                       Use when the session is ending (finalize_session).
+                       Leave False when called mid-session (e.g. /tldv-send)
+                       so that live transcription continues after the flush.
+        """
+        if stop_loop and self._live_task and not self._live_task.done():
+            self._live_task.cancel()
+            try:
+                await self._live_task
+            except asyncio.CancelledError:
+                pass
+
         if not self._sink:
             return
         from transcriber import transcribe

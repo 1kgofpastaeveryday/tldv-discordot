@@ -31,7 +31,6 @@ from transcriber import transcribe
 # Active recording sessions: guild_id -> RecordingSession
 active_sessions: dict[int, RecordingSession] = {}
 
-KATALA_BOT_ID = config.KATALA_BOT_ID
 JST = timezone(timedelta(hours=9))
 SILENCE_TIMEOUT = 60 * 60  # 60 minutes
 
@@ -62,9 +61,11 @@ _VOCAB_HINTS = [
 _MAX_PROMPT_CHARS = 250  # tested safe up to 284 on 2.4s chunks
 
 
-def _build_whisper_prompt(vc_member_names: list[str]) -> str:
-    """Build Whisper initial_prompt from VC members + domain vocabulary."""
-    parts = list(vc_member_names)
+def _build_whisper_prompt(vc_member_names: list[str], guild_id: int | None = None) -> str:
+    """Build Whisper initial_prompt from guild vocab + VC members + domain vocabulary."""
+    # Guild-specific words first (highest priority, closest to audio context)
+    guild_words = storage.get_guild_vocab(guild_id) if guild_id is not None else []
+    parts = guild_words + list(vc_member_names)
     prompt = "、".join(parts)
     for hint in _VOCAB_HINTS:
         candidate = prompt + "、" + hint if prompt else hint
@@ -156,12 +157,18 @@ async def finalize_session(bot: commands.Bot, guild_id: int):
 
     text_channel = bot.get_channel(session.text_channel_id)
 
-    # Flush any in-progress speech before stopping
-    await session.flush_live_transcript()
+    # Stop the live loop and flush any in-progress speech before stopping.
+    # stop_loop=True cancels the live task first so flush and the loop
+    # cannot race to consume the same audio chunks.
+    await session.flush_live_transcript(stop_loop=True)
     wav_files, seg_start, seg_end = session.stop()
 
     # Disconnect from VC immediately — don't wait for transcription
-    await session.voice_client.disconnect()
+    try:
+        await asyncio.wait_for(session.voice_client.disconnect(), timeout=5.0)
+    except asyncio.TimeoutError:
+        log.warning("Voice client disconnect timed out, forcing close")
+        await session.voice_client.disconnect(force=True)
 
     if not wav_files:
         if text_channel:
@@ -201,7 +208,7 @@ async def finalize_session(bot: commands.Bot, guild_id: int):
     except Exception as e:
         log.error("Transcription failed during finalize: %s", e, exc_info=True)
         if text_channel:
-            await text_channel.send(f"文字起こし中にエラーが発生しました: {e}")
+            await text_channel.send("文字起こし中にエラーが発生しました。ログを確認してください。")
 
 
 DISCORD_FILE_SIZE_LIMIT = 8 * 1024 * 1024  # 8MB (safe limit for non-boosted servers)
@@ -240,8 +247,9 @@ async def send_to_katala(
     call_time_str: str,
     channel_name: str,
     caller: discord.Member,
+    guild_id: int,
 ):
-    """Send transcript file(s) with katala mention."""
+    """Send transcript file(s). In katala mode, also mentions Katala for summarization."""
     chunks = split_transcript_text(transcript_text)
 
     if len(chunks) > 1:
@@ -255,14 +263,20 @@ async def send_to_katala(
         )
         await channel.send(file=txt_file)
 
-    # Send katala mention at the end
-    message = (
-        f"<@!{KATALA_BOT_ID}> このtxtファイルは、"
-        f"{call_time_str} に {channel_name} で行われた通話の議事録です。"
-        f"（記録者: {caller.mention}）"
-        f"この内容を要約し、箇条書きで出力してください。"
-    )
-    await channel.send(content=message)
+    output_mode = config.get_guild_setting(guild_id, "output_mode")
+    if output_mode == "katala":
+        katala_bot_id = config.get_guild_setting(guild_id, "katala_bot_id")
+        message = (
+            f"<@!{katala_bot_id}> このtxtファイルは、"
+            f"{call_time_str} に {channel_name} で行われた通話の議事録です。"
+            f"（記録者: {caller.mention}）"
+            f"この内容を要約し、箇条書きで出力してください。"
+        )
+        await channel.send(content=message)
+    else:
+        await channel.send(
+            f"📄 {call_time_str} / {channel_name} の文字起こし（記録者: {caller.mention}）"
+        )
 
 
 def create_bot() -> commands.Bot:
@@ -270,15 +284,13 @@ def create_bot() -> commands.Bot:
     intents.message_content = True
     intents.voice_states = True
 
-    guild_obj = discord.Object(id=config.GUILD_ID)
     _silence_started = False
 
     class TldvBot(commands.Bot):
         async def setup_hook(self):
-            # Sync slash commands to the target guild
-            self.tree.copy_global_to(guild=guild_obj)
-            await self.tree.sync(guild=guild_obj)
-            log.info("Slash commands synced.")
+            # Sync globally; per-guild instant sync happens in on_ready
+            await self.tree.sync()
+            log.info("Slash commands synced globally.")
 
     bot = TldvBot(command_prefix="!", intents=intents)
 
@@ -286,9 +298,20 @@ def create_bot() -> commands.Bot:
     async def on_ready():
         nonlocal _silence_started
         log.info("Bot ready: %s (ID: %s)", bot.user.name, bot.user.id)
+        # Per-guild instant sync (guilds are populated here, unlike setup_hook)
+        for guild in bot.guilds:
+            bot.tree.copy_global_to(guild=guild)
+            await bot.tree.sync(guild=guild)
+        log.info("Slash commands synced to %d guilds.", len(bot.guilds))
         if not _silence_started:
             _silence_started = True
             bot.loop.create_task(silence_checker())
+
+    @bot.event
+    async def on_guild_join(guild: discord.Guild):
+        bot.tree.copy_global_to(guild=guild)
+        await bot.tree.sync(guild=guild)
+        log.info("Slash commands synced to new guild: %s (%s)", guild.name, guild.id)
 
     async def silence_checker():
         while True:
@@ -404,7 +427,7 @@ def create_bot() -> commands.Bot:
 
             # Build initial prompt with VC member names + domain vocabulary hints
             vc_members = [m.display_name for m in channel.members if not m.bot]
-            initial_prompt = _build_whisper_prompt(vc_members)
+            initial_prompt = _build_whisper_prompt(vc_members, guild_id=interaction.guild.id)
             log.info("Whisper prompt (%d chars): %s", len(initial_prompt), initial_prompt)
 
             # Ignore all bot users in the VC (don't record their audio)
@@ -430,7 +453,7 @@ def create_bot() -> commands.Bot:
         except Exception as e:
             log.error("tldv-join failed: %s", e, exc_info=True)
             try:
-                await interaction.followup.send(f"エラーが発生したよ: {e}")
+                await interaction.followup.send("接続中にエラーが発生したよ。しばらく待ってから再試行してみて。")
             except Exception:
                 pass
 
@@ -494,8 +517,15 @@ def create_bot() -> commands.Bot:
 
             await interaction.response.defer()
 
+            # Flush any in-progress (mid-utterance) audio into the live buffer
+            # before reading it.  This captures tail audio that the background
+            # loop hasn't processed yet because the silence timeout hasn't fired.
+            # stop_loop=False so live transcription continues after the cut.
+            await session.flush_live_transcript()
+
             # Use live buffer if available, otherwise fall back to cut+transcribe
-            if len(session.transcript) > 0:
+            used_live_path = len(session.transcript) > 0
+            if used_live_path:
                 transcript_text = session.transcript.get_text()
                 participants = session.transcript.get_participants()
                 seg_start = session.segment_start_time
@@ -521,7 +551,7 @@ def create_bot() -> commands.Bot:
             )
 
             call_time_str = format_datetime(seg_start)
-            await send_to_katala(interaction.channel, transcript_text, call_time_str, session.channel.name, interaction.user)
+            await send_to_katala(interaction.channel, transcript_text, call_time_str, session.channel.name, interaction.user, guild_id=guild_id)
 
             # Store in log as already sent
             storage.add_session(
@@ -538,14 +568,12 @@ def create_bot() -> commands.Bot:
                 last_sid = unsent[-1][0]
                 storage.mark_sent(last_sid)
 
-            # Clean up old segment WAVs BEFORE cutting (so we don't delete the new segment)
-            _cleanup_segment_dirs(guild_id, session.start_time)
-
-            # Clear buffer and cut segment for fresh start
+            # Clear live buffer first, then cut a fresh segment.
+            # Cleanup old dirs AFTER cut so we don't delete the active segment.
             session.transcript.clear()
-            if not wav_files:
-                # Only cut if we didn't already cut above (live path)
+            if used_live_path:
                 session.cut()
+            _cleanup_segment_dirs(guild_id, session.start_time)
 
             await interaction.followup.send("✅ 送信完了！録音は継続中。")
             return
@@ -577,7 +605,7 @@ def create_bot() -> commands.Bot:
             transcript_text = f.read()
 
         call_time_str = format_datetime(session_data["start_time"])
-        await send_to_katala(interaction.channel, transcript_text, call_time_str, session_data["channel_name"], interaction.user)
+        await send_to_katala(interaction.channel, transcript_text, call_time_str, session_data["channel_name"], interaction.user, guild_id=guild_id)
 
         storage.mark_sent(sid)
         await interaction.followup.send("✅ 送信完了！")
@@ -679,7 +707,94 @@ def create_bot() -> commands.Bot:
             f"🗑️ #{num}（{channel_name} {start_str}）を削除しました。"
         )
 
+    @bot.tree.command(name="tldv-memo", description="現在の通話にメモを差し込みます")
+    @app_commands.describe(text="差し込むメモの内容")
+    async def tldv_memo(interaction: discord.Interaction, text: str):
+        guild_id = interaction.guild.id
+        session = active_sessions.get(guild_id)
+        if session is None:
+            await interaction.response.send_message("録音中じゃないよ。", ephemeral=True)
+            return
+        offset = time.time() - session.start_time
+        session.transcript.add_memo(text, offset)
+        ts = format_timestamp(offset)
+        await interaction.response.send_message(f"📌 [{ts}] メモを追加: {text}", ephemeral=True)
+
+    @bot.tree.command(name="tldv-init-view", description="このサーバーのWhisper語彙ヒントを表示します")
+    async def tldv_init_view(interaction: discord.Interaction):
+        words = storage.get_guild_vocab(interaction.guild.id)
+        if not words:
+            await interaction.response.send_message("語彙ヒントはまだ登録されていないよ。", ephemeral=True)
+        else:
+            listing = "\n".join(f"• {w}" for w in words)
+            await interaction.response.send_message(f"📝 登録済み語彙ヒント ({len(words)}件):\n{listing}", ephemeral=True)
+
+    @bot.tree.command(name="tldv-init-add", description="Whisper語彙ヒントに単語を追加します")
+    @app_commands.describe(word="追加する単語・フレーズ")
+    @app_commands.default_permissions(manage_guild=True)
+    async def tldv_init_add(interaction: discord.Interaction, word: str):
+        added = storage.add_guild_vocab(interaction.guild.id, word)
+        if added:
+            await interaction.response.send_message(f"✅ 「{word}」を追加しました。", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"「{word}」はすでに登録済みだよ。", ephemeral=True)
+
+    @bot.tree.command(name="tldv-init-delete", description="Whisper語彙ヒントから単語を削除します")
+    @app_commands.describe(word="削除する単語・フレーズ")
+    @app_commands.default_permissions(manage_guild=True)
+    async def tldv_init_delete(interaction: discord.Interaction, word: str):
+        deleted = storage.delete_guild_vocab(interaction.guild.id, word)
+        if deleted:
+            await interaction.response.send_message(f"🗑️ 「{word}」を削除しました。", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"「{word}」は登録されていないよ。", ephemeral=True)
+
+    @bot.tree.command(name="tldv-init-clear", description="このサーバーのWhisper語彙ヒントをすべて削除します")
+    @app_commands.default_permissions(manage_guild=True)
+    async def tldv_init_clear(interaction: discord.Interaction):
+        count = storage.clear_guild_vocab(interaction.guild.id)
+        if count == 0:
+            await interaction.response.send_message("削除できる語彙ヒントがないよ。", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"🗑️ {count}件の語彙ヒントをすべて削除しました。", ephemeral=True)
+
+    @bot.tree.command(name="tldv-config", description="このサーバーの設定を表示します")
+    async def tldv_config(interaction: discord.Interaction):
+        guild_id = interaction.guild.id
+        output_mode = config.get_guild_setting(guild_id, "output_mode")
+        katala_bot_id = config.get_guild_setting(guild_id, "katala_bot_id")
+        await interaction.response.send_message(
+            f"**サーバー設定**\n"
+            f"• output_mode: `{output_mode}`\n"
+            f"• katala_bot_id: `{katala_bot_id}`",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="tldv-config-mode", description="送信モードを設定します")
+    @app_commands.describe(mode="katala=Katalaに要約依頼 / personal=ファイル送信のみ")
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.choices(mode=[
+        app_commands.Choice(name="katala", value="katala"),
+        app_commands.Choice(name="personal", value="personal"),
+    ])
+    async def tldv_config_mode(interaction: discord.Interaction, mode: app_commands.Choice[str]):
+        storage.set_guild_config(interaction.guild.id, "output_mode", mode.value)
+        await interaction.response.send_message(f"✅ output_mode を `{mode.value}` に設定しました。", ephemeral=True)
+
+    @bot.tree.command(name="tldv-config-katala", description="KatalaボットのIDを設定します")
+    @app_commands.describe(bot_id="KatalaボットのユーザーID（数字）")
+    @app_commands.default_permissions(manage_guild=True)
+    async def tldv_config_katala(interaction: discord.Interaction, bot_id: str):
+        try:
+            bid = int(bot_id)
+        except ValueError:
+            await interaction.response.send_message("数字のIDを入力してね。", ephemeral=True)
+            return
+        storage.set_guild_config(interaction.guild.id, "katala_bot_id", bid)
+        await interaction.response.send_message(f"✅ katala_bot_id を `{bid}` に設定しました。", ephemeral=True)
+
     @bot.tree.command(name="delete-all-tldv-log", description="未送信のログを全て削除します")
+    @app_commands.default_permissions(manage_guild=True)
     async def tldv_delete_all(interaction: discord.Interaction):
         guild_id = interaction.guild.id
         count = storage.delete_all_sessions(guild_id)
