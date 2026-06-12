@@ -10,7 +10,9 @@ import logging
 import davey
 
 from discord.ext.voice_recv import VoiceRecvClient, AudioSink, VoiceData
+from discord.ext.voice_recv.reader import AudioReader
 from discord.ext.voice_recv import rtp
+from discord.opus import OpusError
 
 import config
 
@@ -153,6 +155,59 @@ def _patch_reader_for_dave(reader, voice_client):
     reader.callback = patched_callback
     connection.add_socket_listener(patched_callback)
     log.debug("DAVE decryption patch applied")
+
+
+def _patch_router_for_resilience(reader):
+    """Patch PacketRouter._do_run so a single OpusError doesn't kill the thread.
+
+    The upstream _do_run loop has no per-packet error handling — one corrupted
+    Opus packet propagates up to run(), sets reader.error, and calls
+    stop_listening(), killing the entire recording session.
+    """
+    import types
+
+    router = reader.packet_router
+    _opus_errors = [0]
+
+    def _resilient_do_run(self):
+        while not self._end_thread.is_set():
+            self.waiter.wait()
+            with self._lock:
+                for decoder in self.waiter.items:
+                    try:
+                        data = decoder.pop_data()
+                    except OpusError as e:
+                        _opus_errors[0] += 1
+                        if _opus_errors[0] <= 5 or _opus_errors[0] % 100 == 0:
+                            log.warning(
+                                "OpusError in decoder ssrc=%s (error #%d), skipping: %s",
+                                decoder.ssrc, _opus_errors[0], e,
+                            )
+                        continue
+                    if data is not None:
+                        self.sink.write(data.source, data)
+
+    router._do_run = types.MethodType(_resilient_do_run, router)
+    log.debug("PacketRouter resilience patch applied")
+
+
+def _start_listening_with_patches(voice_client: VoiceRecvClient, sink: AudioSink) -> None:
+    """Start listening only after patching the new AudioReader.
+
+    `VoiceRecvClient.listen()` starts the reader threads immediately, which
+    leaves a race where the stock packet router can die on the first corrupted
+    Opus packet before our monkey-patches are installed.
+    """
+    if not voice_client.is_connected():
+        raise RuntimeError("Voice client is not connected")
+    if voice_client.is_listening():
+        raise RuntimeError("Voice client is already listening")
+
+    reader = AudioReader(sink, voice_client)
+    voice_client._reader = reader
+    _patch_reader_for_dave(reader, voice_client)
+    _patch_router_for_resilience(reader)
+    reader.start()
 
 
 class MultiUserWaveSink(AudioSink):
@@ -461,10 +516,7 @@ class RecordingSession:
         """Start recording with a per-user WAV sink and live transcription."""
         output_dir = self._make_output_dir(f"segment_{self._segment_count}")
         self._sink = MultiUserWaveSink(output_dir, ignored_user_ids=self._ignored_user_ids, on_audio_callback=self._update_last_audio_time)
-        self.voice_client.listen(self._sink)
-        # Patch the reader to add DAVE decryption
-        if self.voice_client._reader:
-            _patch_reader_for_dave(self.voice_client._reader, self.voice_client)
+        _start_listening_with_patches(self.voice_client, self._sink)
         # Start background live transcription
         loop = asyncio.get_running_loop()
         self._live_task = loop.create_task(self._live_transcribe_loop())
@@ -560,10 +612,7 @@ class RecordingSession:
         self.segment_start_time = time.time()
         output_dir = self._make_output_dir(f"segment_{self._segment_count}")
         self._sink = MultiUserWaveSink(output_dir, ignored_user_ids=self._ignored_user_ids, on_audio_callback=self._update_last_audio_time)
-        self.voice_client.listen(self._sink)
-        # Re-apply DAVE patch for new reader
-        if self.voice_client._reader:
-            _patch_reader_for_dave(self.voice_client._reader, self.voice_client)
+        _start_listening_with_patches(self.voice_client, self._sink)
 
         log.debug("Segment cut: segment_%d, %d users", self._segment_count - 1, len(wav_files))
         return wav_files, segment_start, segment_end
