@@ -6,6 +6,7 @@ import time
 import threading
 import wave
 import logging
+from collections import defaultdict, deque
 from typing import BinaryIO
 
 import davey
@@ -234,6 +235,8 @@ class MultiUserWaveSink(AudioSink):
         self._frames_written: dict[int, int] = {}
         self._transcribed_frame: dict[int, int] = {}
         self._chunk_start_wall: dict[int, float] = {}
+        self._last_packet_end: dict[int, float] = {}
+        self._chunk_anchors: dict[int, deque[tuple[int, float]]] = defaultdict(deque)
         self._speaking: dict[int, bool] = {}
         self._last_voice_time: dict[int, float] = {}
         self._utterance_end: dict[int, int] = {}
@@ -275,9 +278,13 @@ class MultiUserWaveSink(AudioSink):
             self._get_writer(uid).writeframes(data.pcm)
             self._has_data = True
             written = self._frames_written.get(uid, 0)
+            frames = len(data.pcm) // (self.CHANNELS * self.SAMPLE_WIDTH)
             if written == self._transcribed_frame.get(uid, 0):
                 self._chunk_start_wall[uid] = now
-            self._frames_written[uid] = written + len(data.pcm) // (self.CHANNELS * self.SAMPLE_WIDTH)
+            elif now - self._last_packet_end[uid] > _VAD_SILENCE_TIMEOUT:
+                self._chunk_anchors[uid].append((written, now))
+            self._frames_written[uid] = written + frames
+            self._last_packet_end[uid] = now + frames / self.SAMPLING_RATE
 
             was_speaking = self._speaking.get(uid, False)
             if rms > _VAD_RMS_THRESHOLD:
@@ -331,7 +338,11 @@ class MultiUserWaveSink(AudioSink):
 
     def _advance_transcription(self, uid: int, start: int, end: int) -> float:
         chunk_start = self._chunk_start_wall[uid]
-        self._chunk_start_wall[uid] += (end - start) / self.SAMPLING_RATE
+        anchors = self._chunk_anchors[uid]
+        if anchors and anchors[0][0] == end:
+            _, self._chunk_start_wall[uid] = anchors.popleft()
+        else:
+            self._chunk_start_wall[uid] += (end - start) / self.SAMPLING_RATE
         self._transcribed_frame[uid] = end
         if self._utterance_end.get(uid, 0) <= end:
             self._utterance_end.pop(uid, None)
@@ -347,12 +358,10 @@ class MultiUserWaveSink(AudioSink):
                     continue
                 start = self._transcribed_frame.get(uid, 0)
                 utterance_end = self._utterance_end.get(uid, 0)
-                if utterance_end > start:
-                    end = min(utterance_end, start + chunk_limit)
-                elif written - start >= chunk_limit:
-                    end = start + chunk_limit
-                else:
+                anchors = self._chunk_anchors[uid]
+                if not anchors and utterance_end <= start and written - start < chunk_limit:
                     continue
+                end = min(utterance_end or written, anchors[0][0] if anchors else written, start + chunk_limit)
                 if end - start < self.SAMPLING_RATE:
                     self._advance_transcription(uid, start, end)
                     continue
@@ -364,16 +373,25 @@ class MultiUserWaveSink(AudioSink):
                     os.remove(path)
         return result
 
-    def flush_remaining_chunks(self) -> dict[int, tuple[str, float]]:
-        """Export any pending audio of at least one second."""
-        result = {}
+    def flush_remaining_chunks(self) -> list[tuple[int, str, float]]:
+        """Export pending audio, keeping segments on either side of a packet gap separate."""
+        result = []
         with self._pcm_lock:
-            for uid, end in self._frames_written.items():
-                start = self._transcribed_frame.get(uid, 0)
-                if uid not in self._writers or end - start < self.SAMPLING_RATE:
+            for uid, written in self._frames_written.items():
+                if uid not in self._writers:
                     continue
-                path, _ = self._export_frames(uid, start, end, "flush")
-                result[uid] = (path, self._advance_transcription(uid, start, end))
+                start = self._transcribed_frame.get(uid, 0)
+                anchors = self._chunk_anchors[uid]
+                while start < written:
+                    end = anchors[0][0] if anchors else written
+                    if end - start >= self.SAMPLING_RATE:
+                        path, _ = self._export_frames(uid, start, end, "flush")
+                        result.append((uid, path, self._advance_transcription(uid, start, end)))
+                    elif anchors:
+                        self._advance_transcription(uid, start, end)
+                    else:
+                        break
+                    start = end
         return result
 
     def cleanup(self) -> None:
@@ -620,7 +638,7 @@ class RecordingSession:
             if not chunk_files:
                 return
             new_segments = []
-            for user_id, (wav_path, chunk_wall_time) in chunk_files.items():
+            for user_id, wav_path, chunk_wall_time in chunk_files:
                 session_offset = chunk_wall_time - self.start_time
                 name = self._resolve_user(user_id)
                 try:

@@ -62,10 +62,40 @@ class AudioSinkTests(unittest.TestCase):
         self.assertEqual(first, pcm * 30)
         self.assertFalse(self.sink.get_new_chunk_files())
 
-        path, started_at = self.sink.flush_remaining_chunks()[self.user.id]
+        (uid, path, started_at), = self.sink.flush_remaining_chunks()
+        self.assertEqual(uid, self.user.id)
         self.assertEqual(started_at, 80.0)
         self.assertEqual(self.read_wav(path, remove=True), pcm * 2)
         self.assertFalse(self.sink.flush_remaining_chunks())
+
+    def test_resumed_speech_uses_its_wall_time_after_a_packet_gap(self):
+        speech = self.sample * 8_000
+        silence = b"\0" * len(speech)
+        self.write(speech, 1)
+        for _ in range(3):
+            self.write(silence, 1)
+        path, _ = self.sink.get_new_chunk_files()[self.user.id]
+        self.read_wav(path, remove=True)
+
+        self.now = 110.0
+        self.write(speech, 1)
+        self.write(silence, 1)
+        self.write(silence, 1)
+        ready = self.sink.get_new_chunk_files() or self.sink.get_new_chunk_files()
+        path, started_at = ready[self.user.id]
+        self.assertEqual(self.read_wav(path, remove=True), speech + silence * 2)
+        self.assertEqual(started_at, 110.0)
+
+    def test_flush_preserves_the_audio_on_both_sides_of_a_gap(self):
+        first = self.sample * 8_000
+        second = struct.pack("<hh", 900, -900) * 8_000
+        self.write(first, 1)
+        self.now = 110.0
+        self.write(second, 1)
+
+        chunks = self.sink.flush_remaining_chunks()
+        self.assertEqual([(uid, start) for uid, _, start in chunks], [(self.user.id, 50.0), (self.user.id, 110.0)])
+        self.assertEqual([self.read_wav(path, remove=True) for _, path, _ in chunks], [first, second])
 
     def test_preview_offers_full_audio_after_partial_transcription(self):
         text_audio = self.sample * 8_000
