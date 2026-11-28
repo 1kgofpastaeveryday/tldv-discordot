@@ -6,6 +6,7 @@ import time
 import threading
 import wave
 import logging
+from typing import BinaryIO
 
 import davey
 
@@ -22,6 +23,7 @@ _VAD_RMS_THRESHOLD = 300
 _VAD_SILENCE_TIMEOUT = 1.5
 # How often to check for completed utterances to transcribe (seconds)
 LIVE_TRANSCRIBE_INTERVAL = 2
+_MAX_LIVE_CHUNK_SECONDS = 30
 
 log = logging.getLogger(__name__)
 
@@ -211,7 +213,7 @@ def _start_listening_with_patches(voice_client: VoiceRecvClient, sink: AudioSink
 
 
 class MultiUserWaveSink(AudioSink):
-    """Collects per-user PCM audio data into separate WAV files."""
+    """Records per-user WAVs and reads live chunks from those files."""
 
     CHANNELS = 2
     SAMPLE_WIDTH = 2  # 16-bit
@@ -223,194 +225,168 @@ class MultiUserWaveSink(AudioSink):
         os.makedirs(output_dir, exist_ok=True)
         self._ignored_user_ids = ignored_user_ids or set()
         self._on_audio_callback = on_audio_callback
-        # user_id -> wave.Wave_write
         self._writers: dict[int, wave.Wave_write] = {}
+        self._writer_files: dict[int, BinaryIO] = {}
         self._paths: dict[int, str] = {}
         self._has_data = False
-        # In-memory PCM buffers for non-destructive peek and live transcription
-        self._pcm_buffers: dict[int, bytearray] = {}
+        self._closed = False
         self._pcm_lock = threading.Lock()
-        # Track how much PCM has already been transcribed per user
-        self._transcribed_offset: dict[int, int] = {}
-        # Voice activity tracking
+        self._frames_written: dict[int, int] = {}
+        self._transcribed_frame: dict[int, int] = {}
+        self._chunk_start_wall: dict[int, float] = {}
         self._speaking: dict[int, bool] = {}
         self._last_voice_time: dict[int, float] = {}
-        # Byte offset in PCM buffer where a completed utterance ends (per user).
-        # Set when user stops speaking; consumed by get_new_chunk_files().
         self._utterance_end: dict[int, int] = {}
-        self._bytes_per_sec = self.SAMPLING_RATE * self.SAMPLE_WIDTH * self.CHANNELS
-        # Wall-clock time when the current chunk's first PCM frame arrived (per user).
-        # Reset each time a chunk is consumed by get_new_chunk_files().
-        self._chunk_first_frame_wall: dict[int, float] = {}
-        # Tracks whether we've recorded the first frame time for the current chunk
-        self._chunk_frame_recorded: dict[int, bool] = {}
 
     def wants_opus(self) -> bool:
         return False
 
     def _get_writer(self, user_id: int) -> wave.Wave_write:
         if user_id not in self._writers:
-            os.makedirs(self.output_dir, exist_ok=True)
             path = os.path.join(self.output_dir, f"user_{user_id}.wav")
+            file = open(path, "w+b")
+            writer = wave.open(file, "wb")
+            writer.setnchannels(self.CHANNELS)
+            writer.setsampwidth(self.SAMPLE_WIDTH)
+            writer.setframerate(self.SAMPLING_RATE)
             self._paths[user_id] = path
-            w = wave.open(path, "wb")
-            w.setnchannels(self.CHANNELS)
-            w.setsampwidth(self.SAMPLE_WIDTH)
-            w.setframerate(self.SAMPLING_RATE)
-            self._writers[user_id] = w
+            self._writer_files[user_id] = file
+            self._writers[user_id] = writer
         return self._writers[user_id]
 
     @staticmethod
     def _pcm_rms(pcm: bytes) -> float:
         """Calculate RMS of 16-bit PCM data."""
-        if len(pcm) < 2:
-            return 0.0
         n_samples = len(pcm) // 2
+        if not n_samples:
+            return 0.0
         samples = struct.unpack(f"<{n_samples}h", pcm[:n_samples * 2])
         return (sum(s * s for s in samples) / n_samples) ** 0.5
 
     def write(self, user, data: VoiceData) -> None:
-        if user is None:
+        if user is None or user.id in self._ignored_user_ids or not data.pcm:
             return
-        if user.id in self._ignored_user_ids:
-            return
-        self._has_data = True
-        if self._on_audio_callback:
-            self._on_audio_callback()
-        writer = self._get_writer(user.id)
-        writer.writeframes(data.pcm)
-
-        # Buffer PCM in memory for non-destructive peek and live transcription
         uid = user.id
         now = time.time()
-        with self._pcm_lock:
-            if uid not in self._pcm_buffers:
-                self._pcm_buffers[uid] = bytearray()
-            self._pcm_buffers[uid].extend(data.pcm)
-            # Record wall-clock time of the first frame in the current un-transcribed chunk
-            if not self._chunk_frame_recorded.get(uid, False):
-                self._chunk_first_frame_wall[uid] = now
-                self._chunk_frame_recorded[uid] = True
-
-        # Voice activity detection
         rms = self._pcm_rms(data.pcm)
-        was_speaking = self._speaking.get(uid, False)
+        with self._pcm_lock:
+            if self._closed:
+                return
+            self._get_writer(uid).writeframes(data.pcm)
+            self._has_data = True
+            written = self._frames_written.get(uid, 0)
+            if written == self._transcribed_frame.get(uid, 0):
+                self._chunk_start_wall[uid] = now
+            self._frames_written[uid] = written + len(data.pcm) // (self.CHANNELS * self.SAMPLE_WIDTH)
 
-        if rms > _VAD_RMS_THRESHOLD:
-            self._last_voice_time[uid] = now
-            if not was_speaking:
-                self._speaking[uid] = True
-                name = user.display_name if hasattr(user, 'display_name') else f"User#{uid}"
-                log.debug("%s started speaking", name)
-        elif was_speaking and (now - self._last_voice_time.get(uid, 0)) > _VAD_SILENCE_TIMEOUT:
-            self._speaking[uid] = False
-            # Mark current buffer position as end of completed utterance
-            with self._pcm_lock:
-                self._utterance_end[uid] = len(self._pcm_buffers.get(uid, b""))
-            name = user.display_name if hasattr(user, 'display_name') else f"User#{uid}"
-            log.debug("%s stopped speaking", name)
+            was_speaking = self._speaking.get(uid, False)
+            if rms > _VAD_RMS_THRESHOLD:
+                self._last_voice_time[uid] = now
+                if not was_speaking:
+                    self._speaking[uid] = True
+                    log.debug("%s started speaking", getattr(user, "display_name", f"User#{uid}"))
+            elif was_speaking and now - self._last_voice_time[uid] > _VAD_SILENCE_TIMEOUT:
+                self._speaking[uid] = False
+                self._utterance_end[uid] = self._frames_written[uid]
+                log.debug("%s stopped speaking", getattr(user, "display_name", f"User#{uid}"))
+        if self._on_audio_callback:
+            self._on_audio_callback()
+
+    def _export_frames(self, uid: int, start: int, end: int, prefix: str, *, measure_rms: bool = False) -> tuple[str, float]:
+        """Copy a WAV range in blocks. The caller holds the PCM lock."""
+        fd, path = tempfile.mkstemp(suffix=".wav", prefix=f"{prefix}_user_{uid}_")
+        os.close(fd)
+        file = self._writer_files[uid]
+        write_position = file.tell()
+        energy = 0
+        try:
+            file.seek(0)
+            with wave.open(file, "rb") as source, wave.open(path, "wb") as target:
+                target.setparams(source.getparams())
+                target.setnframes(end - start)
+                source.setpos(start)
+                for offset in range(start, end, 8192):
+                    frames = min(8192, end - offset)
+                    pcm = source.readframes(frames)
+                    if len(pcm) != frames * self.CHANNELS * self.SAMPLE_WIDTH:
+                        raise EOFError("Recorded WAV ended before the requested frame")
+                    target.writeframesraw(pcm)
+                    if measure_rms:
+                        energy += sum(sample * sample for sample, in struct.iter_unpack("<h", pcm))
+        except Exception:
+            os.remove(path)
+            raise
+        finally:
+            file.seek(write_position)
+        return path, (energy / ((end - start) * self.CHANNELS)) ** 0.5
 
     def peek_files(self) -> dict[int, str]:
-        """Create temp WAV files from ALL in-memory PCM for non-destructive preview."""
+        """Create full WAV snapshots of the current segment for preview."""
         result = {}
         with self._pcm_lock:
-            for uid, pcm in self._pcm_buffers.items():
-                if not pcm:
-                    continue
-                fd, path = tempfile.mkstemp(suffix=".wav", prefix=f"peek_user_{uid}_")
-                os.close(fd)
-                with wave.open(path, "wb") as w:
-                    w.setnchannels(self.CHANNELS)
-                    w.setsampwidth(self.SAMPLE_WIDTH)
-                    w.setframerate(self.SAMPLING_RATE)
-                    w.writeframes(bytes(pcm))
-                result[uid] = path
+            for uid, end in self._frames_written.items():
+                if uid in self._writers and end > 0:
+                    result[uid], _ = self._export_frames(uid, 0, end, "peek")
         return result
 
+    def _advance_transcription(self, uid: int, start: int, end: int) -> float:
+        chunk_start = self._chunk_start_wall[uid]
+        self._chunk_start_wall[uid] += (end - start) / self.SAMPLING_RATE
+        self._transcribed_frame[uid] = end
+        if self._utterance_end.get(uid, 0) <= end:
+            self._utterance_end.pop(uid, None)
+        return chunk_start
+
     def get_new_chunk_files(self) -> dict[int, tuple[str, float]]:
-        """Create temp WAV files for completed utterances only.
-
-        An utterance is complete when the user stops speaking
-        (silence exceeds _VAD_SILENCE_TIMEOUT).
-
-        Returns {user_id: (wav_path, chunk_wall_clock_start)}.
-        """
+        """Export completed utterances or bounded chunks of sustained audio."""
         result = {}
-        min_bytes = self.SAMPLING_RATE * self.SAMPLE_WIDTH * self.CHANNELS  # ~0.5s
-
+        chunk_limit = self.SAMPLING_RATE * _MAX_LIVE_CHUNK_SECONDS
         with self._pcm_lock:
-            for uid in list(self._utterance_end.keys()):
-                end = self._utterance_end[uid]
-                offset = self._transcribed_offset.get(uid, 0)
-                if end <= offset:
-                    del self._utterance_end[uid]
+            for uid, written in self._frames_written.items():
+                if uid not in self._writers:
                     continue
-                new_pcm = self._pcm_buffers[uid][offset:end]
-                if len(new_pcm) < min_bytes:
-                    del self._utterance_end[uid]
+                start = self._transcribed_frame.get(uid, 0)
+                utterance_end = self._utterance_end.get(uid, 0)
+                if utterance_end > start:
+                    end = min(utterance_end, start + chunk_limit)
+                elif written - start >= chunk_limit:
+                    end = start + chunk_limit
+                else:
                     continue
-
-                # Skip low-energy chunks (noise/bumps, not speech)
-                chunk_rms = self._pcm_rms(bytes(new_pcm))
-                if chunk_rms < _VAD_RMS_THRESHOLD:
-                    del self._utterance_end[uid]
+                if end - start < self.SAMPLING_RATE:
+                    self._advance_transcription(uid, start, end)
                     continue
-
-                chunk_start_time = self._chunk_first_frame_wall.get(uid, 0)
-                del self._utterance_end[uid]
-                self._chunk_frame_recorded[uid] = False
-
-                fd, path = tempfile.mkstemp(suffix=".wav", prefix=f"chunk_user_{uid}_")
-                os.close(fd)
-                with wave.open(path, "wb") as w:
-                    w.setnchannels(self.CHANNELS)
-                    w.setsampwidth(self.SAMPLE_WIDTH)
-                    w.setframerate(self.SAMPLING_RATE)
-                    w.writeframes(bytes(new_pcm))
-                result[uid] = (path, chunk_start_time)
-
-                # Trim processed PCM to prevent unbounded memory growth during long sessions.
-                # At 48kHz stereo 16-bit, this buffer grows ~11.5MB/min/user.
-                # After 1 hour with 3 users: ~2GB of RAM just for PCM buffers.
-                self._pcm_buffers[uid] = bytearray(self._pcm_buffers[uid][end:])
-                self._transcribed_offset[uid] = 0
-
+                path, rms = self._export_frames(uid, start, end, "chunk", measure_rms=True)
+                chunk_start = self._advance_transcription(uid, start, end)
+                if rms >= _VAD_RMS_THRESHOLD:
+                    result[uid] = (path, chunk_start)
+                else:
+                    os.remove(path)
         return result
 
     def flush_remaining_chunks(self) -> dict[int, tuple[str, float]]:
-        """Force-flush any un-transcribed PCM regardless of utterance state.
-
-        Called when recording stops to capture any in-progress speech
-        that never hit the silence timeout.
-
-        Returns {user_id: (wav_path, chunk_wall_clock_start)}.
-        """
+        """Export any pending audio of at least one second."""
         result = {}
         with self._pcm_lock:
-            for uid, pcm in self._pcm_buffers.items():
-                offset = self._transcribed_offset.get(uid, 0)
-                new_pcm = pcm[offset:]
-                if len(new_pcm) < self.SAMPLING_RATE * self.SAMPLE_WIDTH * self.CHANNELS:
+            for uid, end in self._frames_written.items():
+                start = self._transcribed_frame.get(uid, 0)
+                if uid not in self._writers or end - start < self.SAMPLING_RATE:
                     continue
-                chunk_start_time = self._chunk_first_frame_wall.get(uid, self._last_voice_time.get(uid, 0))
-                self._transcribed_offset[uid] = len(pcm)
-                fd, path = tempfile.mkstemp(suffix=".wav", prefix=f"flush_user_{uid}_")
-                os.close(fd)
-                with wave.open(path, "wb") as w:
-                    w.setnchannels(self.CHANNELS)
-                    w.setsampwidth(self.SAMPLE_WIDTH)
-                    w.setframerate(self.SAMPLING_RATE)
-                    w.writeframes(bytes(new_pcm))
-                result[uid] = (path, chunk_start_time)
+                path, _ = self._export_frames(uid, start, end, "flush")
+                result[uid] = (path, self._advance_transcription(uid, start, end))
         return result
 
     def cleanup(self) -> None:
-        for w in list(self._writers.values()):
-            try:
-                w.close()
-            except Exception:
-                pass
-        self._writers.clear()
+        with self._pcm_lock:
+            self._closed = True
+            for uid, writer in self._writers.items():
+                try:
+                    with self._writer_files[uid]:
+                        writer.close()
+                except OSError:
+                    log.exception("Could not finalize WAV for user %s", uid)
+            self._writers.clear()
+            self._writer_files.clear()
 
     def get_files(self) -> dict[int, str]:
         """Close all writers and return {user_id: wav_path} mapping."""
