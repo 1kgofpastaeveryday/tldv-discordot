@@ -61,6 +61,25 @@ class CurrentTranscriptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(pending), 1)
         self.assertIn("Before cut", Path(pending[0][1]["transcript_path"]).read_text(encoding="utf-8"))
 
+    async def test_deleting_failed_cut_preserves_another_cut_and_active_wav(self):
+        async def deliver(*args, **kwargs):
+            raise RuntimeError("Simulated delivery failure")
+
+        with self.assertRaisesRegex(RuntimeError, "Simulated delivery failure"):
+            await self.send(deliver)
+        self.session.add_text_message("Speaker", "Second cut")
+        with self.assertRaisesRegex(RuntimeError, "Simulated delivery failure"):
+            await self.send(deliver)
+
+        active_wav = Path(self.session._sink.output_dir) / "active.wav"
+        active_wav.write_bytes(b"active audio")
+        (first_id, first), (_, second) = storage.get_unsent_sessions(self.guild.id)
+        storage.delete_session(first_id)
+        self.assertFalse(Path(first["transcript_path"]).exists())
+        self.assertTrue(active_wav.is_file())
+        self.assertEqual(active_wav.read_bytes(), b"active audio")
+        self.assertIn("Second cut", Path(second["transcript_path"]).read_text(encoding="utf-8"))
+
     async def test_delivered_offsets_start_at_the_recorded_segment_boundary(self):
         async def deliver(channel, text, *args, **kwargs):
             self.assertEqual(text, "[00:02] Speaker: Before cut")

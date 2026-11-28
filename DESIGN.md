@@ -113,8 +113,9 @@ recordings/
         user_456.wav
       segment_1/                    ← second segment (after first cut)
         user_123.wav
-      transcript_cut_1741234567000000.txt
       transcript_final_1741234999.txt
+    session_cut_{unique_id}/       ← one cut's separately managed transcript
+      transcript_cut.txt
 ```
 
 `cut()` stops the current sink, closes WAV writers, creates a new segment directory, and restarts recording with a fresh sink. The DAVE patch is re-applied to the new reader.
@@ -206,7 +207,7 @@ When changing `discord.py`, `discord-ext-voice-recv`, or `davey`, record the can
 
 - Atomic writes via `os.replace` (temp file → rename)
 - One in-process lock protects session file reads and read-modify-write operations.
-- `/tldv-send` adds the transcript as unsent before delivery, then marks the UUID returned by `add_session()` as sent. If delivery fails, `/tldv-log` lists the transcript for retry.
+- `/tldv-send` adds the transcript as unsent before delivery, then marks the UUID returned by `add_session()` as sent. If delivery fails, `/tldv-log` lists the transcript for retry. Each cut has its own directory so deleting a cut preserves other transcripts and the active recording.
 - 3-day retention; `cleanup_old()` deletes expired sessions + their files
 - `_delete_session_files()` walks up from transcript path to find and remove the `session_*` directory
 

@@ -4,6 +4,7 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone, timedelta
 
@@ -123,14 +124,15 @@ def build_transcript(segments: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def save_transcript(guild_id: int, session_start: float, segment_name: str, text: str) -> str:
-    """Save transcript text to file, return path."""
-    session_dir = os.path.join(
-        config.RECORDINGS_DIR,
-        str(guild_id),
-        f"session_{int(session_start)}",
-    )
-    os.makedirs(session_dir, exist_ok=True)
+def save_transcript(guild_id: int, segment_name: str, text: str, *, session_start: float | None = None) -> str:
+    """Save an independent cut or the final transcript of a recording."""
+    guild_dir = os.path.join(config.RECORDINGS_DIR, str(guild_id))
+    if session_start is None:
+        os.makedirs(guild_dir, exist_ok=True)
+        session_dir = tempfile.mkdtemp(prefix="session_cut_", dir=guild_dir)
+    else:
+        session_dir = os.path.join(guild_dir, f"session_{int(session_start)}")
+        os.makedirs(session_dir, exist_ok=True)
     path = os.path.join(session_dir, f"transcript_{segment_name}.txt")
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
@@ -184,7 +186,7 @@ async def finalize_session(bot: commands.Bot, guild_id: int):
         all_segments, participants = await transcribe_wavs(bot, guild_id, wav_files, session.initial_prompt)
         transcript_text = build_transcript(all_segments)
         transcript_path = save_transcript(
-            guild_id, session.start_time, f"final_{int(seg_start)}", transcript_text,
+            guild_id, f"final_{int(seg_start)}", transcript_text, session_start=session.start_time,
         )
 
         storage.add_session(
@@ -536,9 +538,7 @@ def create_bot() -> commands.Bot:
                 all_segments, participants = await transcribe_wavs(bot, guild_id, wav_files, session.initial_prompt)
                 transcript_text = build_transcript(all_segments)
 
-            transcript_path = save_transcript(
-                guild_id, session.start_time, f"cut_{int(seg_start * 1_000_000)}", transcript_text,
-            )
+            transcript_path = save_transcript(guild_id, "cut", transcript_text)
 
             # Keep a retryable transcript if Discord delivery fails.
             entry = storage.add_session(
