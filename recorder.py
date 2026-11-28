@@ -434,14 +434,14 @@ class LiveTranscriptBuffer:
             self.segments.extend(new_segments)
             self.segments.sort(key=lambda s: s["start"])
 
-    def get_text(self) -> str:
-        """Get full formatted transcript."""
+    def get_text(self, origin: float = 0.0) -> str:
+        """Format time offsets relative to the selected origin in the session."""
         with self._lock:
             if not self.segments:
                 return "(無音)"
             lines = []
             for seg in self.segments:
-                ts = _format_ts(seg["start"])
+                ts = _format_ts(max(0.0, seg["start"] - origin))
                 lines.append(f"[{ts}] {seg['user']}: {seg['text']}")
             return "\n".join(lines)
 
@@ -498,6 +498,7 @@ class RecordingSession:
         self._sink: MultiUserWaveSink | None = None
         self.transcript = LiveTranscriptBuffer()
         self._live_task: asyncio.Task | None = None
+        self._live_transcript_lock = asyncio.Lock()
         self._user_resolver = user_resolver  # callable(user_id) -> display_name
         self._ignored_user_ids = ignored_user_ids or set()
 
@@ -527,36 +528,37 @@ class RecordingSession:
         await asyncio.sleep(LIVE_TRANSCRIBE_INTERVAL)  # initial wait
         while not self._finished:
             try:
-                chunk_files = self._sink.get_new_chunk_files() if self._sink else {}
-                if chunk_files:
-                    new_segments = []
-                    for user_id, (wav_path, chunk_wall_time) in chunk_files.items():
-                        session_offset = chunk_wall_time - self.start_time
-                        name = self._resolve_user(user_id)
-                        try:
-                            segs = await asyncio.to_thread(transcribe, wav_path, self.initial_prompt)
-                            if not segs:
-                                log.debug("0 segments from chunk for %s (prompt=%d chars)", name, len(self.initial_prompt))
-                            for seg in segs:
-                                new_segments.append({
-                                    "user": name,
-                                    "start": session_offset + seg["start"],
-                                    "end": session_offset + seg["end"],
-                                    "text": seg["text"],
-                                })
-                        except Exception as e:
-                            log.error("Live transcription error for %s: %s", name, e)
-                        finally:
+                async with self._live_transcript_lock:
+                    chunk_files = self._sink.get_new_chunk_files() if self._sink else {}
+                    if chunk_files:
+                        new_segments = []
+                        for user_id, (wav_path, chunk_wall_time) in chunk_files.items():
+                            session_offset = chunk_wall_time - self.start_time
+                            name = self._resolve_user(user_id)
                             try:
-                                os.remove(wav_path)
-                            except OSError:
-                                pass
+                                segs = await asyncio.to_thread(transcribe, wav_path, self.initial_prompt)
+                                if not segs:
+                                    log.debug("0 segments from chunk for %s (prompt=%d chars)", name, len(self.initial_prompt))
+                                for seg in segs:
+                                    new_segments.append({
+                                        "user": name,
+                                        "start": session_offset + seg["start"],
+                                        "end": session_offset + seg["end"],
+                                        "text": seg["text"],
+                                    })
+                            except Exception as e:
+                                log.error("Live transcription error for %s: %s", name, e)
+                            finally:
+                                try:
+                                    os.remove(wav_path)
+                                except OSError:
+                                    pass
 
-                    if new_segments:
-                        self.transcript.append(new_segments)
-                        for seg in new_segments:
-                            ts = _format_ts(seg["start"])
-                            log.info("[LIVE-TX] [%s] %s: %s", ts, seg["user"], seg["text"])
+                        if new_segments:
+                            self.transcript.append(new_segments)
+                            for seg in new_segments:
+                                ts = _format_ts(seg["start"])
+                                log.info("[LIVE-TX] [%s] %s: %s", ts, seg["user"], seg["text"])
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -634,37 +636,38 @@ class RecordingSession:
             except asyncio.CancelledError:
                 pass
 
-        if not self._sink:
-            return
-        from transcriber import transcribe
-        chunk_files = self._sink.flush_remaining_chunks()
-        if not chunk_files:
-            return
-        new_segments = []
-        for user_id, (wav_path, chunk_wall_time) in chunk_files.items():
-            session_offset = chunk_wall_time - self.start_time
-            name = self._resolve_user(user_id)
-            try:
-                segs = await asyncio.to_thread(transcribe, wav_path, self.initial_prompt)
-                for seg in segs:
-                    new_segments.append({
-                        "user": name,
-                        "start": session_offset + seg["start"],
-                        "end": session_offset + seg["end"],
-                        "text": seg["text"],
-                    })
-            except Exception as e:
-                log.error("[LIVE-TX] Flush transcription error: %s", e)
-            finally:
+        async with self._live_transcript_lock:
+            if not self._sink:
+                return
+            from transcriber import transcribe
+            chunk_files = self._sink.flush_remaining_chunks()
+            if not chunk_files:
+                return
+            new_segments = []
+            for user_id, (wav_path, chunk_wall_time) in chunk_files.items():
+                session_offset = chunk_wall_time - self.start_time
+                name = self._resolve_user(user_id)
                 try:
-                    os.remove(wav_path)
-                except OSError:
-                    pass
-        if new_segments:
-            self.transcript.append(new_segments)
-            for seg in new_segments:
-                ts = _format_ts(seg["start"])
-                log.info("[LIVE-TX] [%s] %s: %s", ts, seg["user"], seg["text"])
+                    segs = await asyncio.to_thread(transcribe, wav_path, self.initial_prompt)
+                    for seg in segs:
+                        new_segments.append({
+                            "user": name,
+                            "start": session_offset + seg["start"],
+                            "end": session_offset + seg["end"],
+                            "text": seg["text"],
+                        })
+                except Exception as e:
+                    log.error("[LIVE-TX] Flush transcription error: %s", e)
+                finally:
+                    try:
+                        os.remove(wav_path)
+                    except OSError:
+                        pass
+            if new_segments:
+                self.transcript.append(new_segments)
+                for seg in new_segments:
+                    ts = _format_ts(seg["start"])
+                    log.info("[LIVE-TX] [%s] %s: %s", ts, seg["user"], seg["text"])
 
     def stop(self) -> tuple[dict[int, str], float, float]:
         """Stop recording permanently and save WAV files.

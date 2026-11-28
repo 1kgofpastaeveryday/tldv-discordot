@@ -81,9 +81,9 @@ RecordingSession created
     ├──── /tldv-show ──────▶ read live buffer → display as txt file
     │     (no side effects)    falls back to peek+transcribe if buffer empty
     │
-    ├──── /tldv-send ──────▶ read live buffer → send to Katala
-    │     (recording continues)  save to storage, mark sent, clear buffer, cut segment
-    │                            falls back to cut+transcribe if buffer empty
+    ├──── /tldv-send ──────▶ finish live inference → cut the segment
+    │     (recording continues)  save transcript → send to Katala → mark its UUID sent
+    │                            transcribe the cut WAVs when the live buffer is empty
     │
     ├──── on_message ──────▶ text chat captured into live buffer as "💬 User: text"
     │     (during recording)
@@ -113,11 +113,14 @@ recordings/
         user_456.wav
       segment_1/                    ← second segment (after first cut)
         user_123.wav
-      transcript_cut_1741234567.txt
       transcript_final_1741234999.txt
+    session_cut_{unique_id}/       ← one cut's separately managed transcript
+      transcript_cut.txt
 ```
 
 `cut()` stops the current sink, closes WAV writers, creates a new segment directory, and restarts recording with a fresh sink. The DAVE patch is re-applied to the new reader.
+
+`cut()` returns the previous segment's start and end wall-clock times and sets `segment_start_time` for the new sink. `/tldv-send` stores those times with the transcript and formats live offsets from the exported segment's start. The WAV fallback reports sample offsets within each speaker's WAV. `/tldv-show` displays session-relative offsets when it uses the live buffer.
 
 ## Live Transcription Pipeline
 
@@ -141,13 +144,13 @@ class LiveTranscriptBuffer:
     segments: list[dict]    # [{"start": float, "end": float, "user": str, "text": str}]
 
     def append(self, new_segments)  # add + sort by start time
-    def get_text(self) -> str       # formatted "[MM:SS] User: text"
+    def get_text(self, origin=0.0) -> str  # formatted offsets from origin within the session
     def get_participants() -> list  # unique speaker names
     def clear()                     # reset for next segment
     def __len__()                   # number of segments
 ```
 
-Timestamps in segments are relative to session start: `chunk_wall_time - session.start_time`.
+The live buffer stores offsets from the session start. For a cut transcript, the formatter subtracts `segment_start_time - session.start_time` using the segment being exported. The per-session lock lets an in-progress live chunk finish before a mid-session flush. The Whisper inference lock covers the model call and iteration over its results across sessions.
 
 ### Whisper Configuration
 
@@ -175,6 +178,15 @@ Uses the `davey` library for DAVE protocol handling.
 
 **Fragility**: Any discord.py or voice_recv update can silently break this. The patch logs diagnostics for the first 5 packets only.
 
+### Audio dependency updates
+
+When changing `discord.py`, `discord-ext-voice-recv`, or `davey`, record the candidate versions and run these checks with consenting speakers in a test voice channel before deploying the update:
+
+- Join a DAVE-enabled channel with `/tldv-join` and verify that each speaker has both non-silent audio and readable live text.
+- Have a participant leave and rejoin. Verify that recording continues after the DAVE session changes and inspect the log for persistent SSRC or decryption drops.
+- Run `/tldv-send`, speak again, and run `/tldv-leave`. Verify speech from both segments, the saved transcript, and the absence of reader or Opus errors.
+- Keep the last verified dependency set available for rollback. Revisit the patch when `voice_recv` exposes documented DAVE receive support.
+
 ## Storage
 
 `sessions.json` in `recordings/` directory. Each entry:
@@ -194,24 +206,14 @@ Uses the `davey` library for DAVE protocol handling.
 ```
 
 - Atomic writes via `os.replace` (temp file → rename)
+- One in-process lock protects session file reads and read-modify-write operations.
+- `/tldv-send` adds the transcript as unsent before delivery, then marks the UUID returned by `add_session()` as sent. If delivery fails, `/tldv-log` lists the transcript for retry. Each cut has its own directory so deleting a cut preserves other transcripts and the active recording.
 - 3-day retention; `cleanup_old()` deletes expired sessions + their files
 - `_delete_session_files()` walks up from transcript path to find and remove the `session_*` directory
 
 ## Known Issues and Limitations
 
-### Confirmed Bugs (see CODE_REVIEW.md for details)
+- Live audio uses in-memory PCM buffers. The normal utterance path releases processed samples, but a long stretch without a completed utterance can still increase memory use. [Issue #3](https://github.com/1kgofpastaeveryday/tldv-discordot/issues/3)
+- Voice receive relies on private APIs. Follow the audio dependency checks above on each upgrade. [Issue #6](https://github.com/1kgofpastaeveryday/tldv-discordot/issues/6)
 
-1. **`/tldv-send` live path crashes** — `wav_files` referenced before assignment after the live/fallback branch split (`bot.py:546`)
-2. **PCM buffers grow unbounded** — `_pcm_buffers` only appends, never trims; ~11 MB/min/user (`recorder.py:196`)
-3. **Concurrent Whisper calls** — `_live_transcribe_loop` not properly cancelled before `flush_live_transcript`; `WhisperModel` is not thread-safe (`recorder.py:566`, `bot.py:159`)
-4. **Storage race condition** — no lock on JSON read-modify-write; concurrent async operations can lose data (`storage.py`)
-5. **`mark_sent` fragile indexing** — uses tail of unsent list instead of returned UUID (`bot.py:536`)
-
-### Architectural Limitations
-
-- **DAVE patch fragility** — depends on private discord.py internals; may break on library updates
-- **Single-guild design** — `config.GUILD_ID` is a single value; slash commands synced to one guild only
-- **No Whisper concurrency guard** — no `asyncio.Lock` preventing simultaneous GPU inference calls
-- **Timestamp drift** — after `cut()`, `segment_start_time` diverges from `start_time`; live transcript timestamps use session-relative origin but storage uses segment-relative start
-- **Peek causes duplicates** — `peek_files()` doesn't advance `_transcribed_offset`, so live transcription re-processes overlapping audio
-- **Speech loss on quick stop** — `cut()` creates a new sink; speech buffered in the old sink but not yet silence-timed-out is lost if session is immediately stopped
+When a pull request resolves a reviewed issue, update this section with the current behavior or remove the resolved item in the same change. [CODE_REVIEW.md](CODE_REVIEW.md) describes the historical review at its listed commit.
