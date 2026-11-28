@@ -97,6 +97,22 @@ class AudioSinkTests(unittest.TestCase):
         self.assertEqual([(uid, start) for uid, _, start in chunks], [(self.user.id, 50.0), (self.user.id, 110.0)])
         self.assertEqual([self.read_wav(path, remove=True) for _, path, _ in chunks], [first, second])
 
+    def test_short_speech_stays_available_across_a_packet_gap(self):
+        speech = self.sample * 4_800
+        self.write(speech, 0.6)
+        self.now = 60.0
+        self.write(speech, 0.6)
+
+        ready = self.sink.get_new_chunk_files()
+        self.assertEqual(set(ready), {self.user.id})
+        path, started_at = ready[self.user.id]
+        self.assertEqual(started_at, 50.0)
+        self.assertEqual(self.read_wav(path, remove=True), speech)
+
+        (uid, path, started_at), = self.sink.flush_remaining_chunks()
+        self.assertEqual((uid, started_at), (self.user.id, 60.0))
+        self.assertEqual(self.read_wav(path, remove=True), speech)
+
     def test_preview_offers_full_audio_after_partial_transcription(self):
         text_audio = self.sample * 8_000
         silence = b"\0" * len(text_audio)

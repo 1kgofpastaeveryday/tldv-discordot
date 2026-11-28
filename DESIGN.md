@@ -134,7 +134,7 @@ Instead of fixed-interval chunking, audio is chunked based on speech activity:
 4. When silence exceeds 1.5s → user marked as stopped; `_utterance_end` set to the current WAV frame
 5. `_live_transcribe_loop` polls `get_new_chunk_files()` every 2s
 6. `get_new_chunk_files()` exports pending WAV ranges. A completed utterance or 30 seconds of pending audio is eligible for export.
-7. Chunks below the RMS threshold or shorter than one second are skipped by live inference. The full recorded WAV remains available for batch transcription and preview.
+7. Live inference skips low-energy chunks. It also skips chunks shorter than one second unless they end at a gap in packet delivery. Forced flush exports pending audio of any length, and the full recorded WAV remains available for batch transcription and preview.
 
 The sink keeps frame positions and timing for each user. Live chunks, previews, and flushes copy WAV frames in bounded blocks, even when a user records for a long time without a speech pause. A gap in packet delivery starts a new timing anchor so recorded speech keeps its wall-clock position.
 

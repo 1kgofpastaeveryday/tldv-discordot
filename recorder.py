@@ -361,8 +361,9 @@ class MultiUserWaveSink(AudioSink):
                 anchors = self._chunk_anchors[uid]
                 if not anchors and utterance_end <= start and written - start < chunk_limit:
                     continue
-                end = min(utterance_end or written, anchors[0][0] if anchors else written, start + chunk_limit)
-                if end - start < self.SAMPLING_RATE:
+                gap_end = anchors[0][0] if anchors else written
+                end = min(utterance_end or written, gap_end, start + chunk_limit)
+                if end - start < self.SAMPLING_RATE and not (anchors and end == gap_end):
                     self._advance_transcription(uid, start, end)
                     continue
                 path, rms = self._export_frames(uid, start, end, "chunk", measure_rms=True)
@@ -384,13 +385,8 @@ class MultiUserWaveSink(AudioSink):
                 anchors = self._chunk_anchors[uid]
                 while start < written:
                     end = anchors[0][0] if anchors else written
-                    if end - start >= self.SAMPLING_RATE:
-                        path, _ = self._export_frames(uid, start, end, "flush")
-                        result.append((uid, path, self._advance_transcription(uid, start, end)))
-                    elif anchors:
-                        self._advance_transcription(uid, start, end)
-                    else:
-                        break
+                    path, _ = self._export_frames(uid, start, end, "flush")
+                    result.append((uid, path, self._advance_transcription(uid, start, end)))
                     start = end
         return result
 
