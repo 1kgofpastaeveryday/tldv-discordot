@@ -21,7 +21,7 @@ class AudioSinkTests(unittest.TestCase):
         self.user = SimpleNamespace(id=1, display_name="Test speaker")
         self.sample = struct.pack("<hh", 1_000, -1_000)
         self.now = 50.0
-        self.enterContext(patch.object(recorder.time, "time", side_effect=lambda: self.now))
+        self.enterContext(patch.object(recorder.time, "time", new=lambda: self.now))
 
     def write(self, samples, seconds):
         self.sink.write(self.user, SimpleNamespace(pcm=samples))
