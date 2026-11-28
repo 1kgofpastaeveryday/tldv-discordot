@@ -71,8 +71,8 @@ RecordingSession created
     │
     │  ┌─── _live_transcribe_loop (every 2s) ──────────┐
     │  │  get_new_chunk_files()                         │
-    │  │    → only returns chunks for completed         │
-    │  │      utterances (silence > 1.5s)               │
+    │  │    → reads completed utterances and sustained  │
+    │  │      30-second chunks from the WAV files       │
     │  │  transcribe each chunk via asyncio.to_thread   │
     │  │  append results to LiveTranscriptBuffer        │
     │  │  log new segments to console                   │
@@ -131,10 +131,12 @@ Instead of fixed-interval chunking, audio is chunked based on speech activity:
 1. `MultiUserWaveSink.write()` receives PCM packets from voice_recv thread
 2. RMS is calculated per packet; threshold = 300 (16-bit PCM scale)
 3. When RMS exceeds threshold → user marked as speaking
-4. When silence exceeds 1.5s → user marked as stopped; `_utterance_end` set to current buffer position
+4. When silence exceeds 1.5s → user marked as stopped; `_utterance_end` set to the current WAV frame
 5. `_live_transcribe_loop` polls `get_new_chunk_files()` every 2s
-6. `get_new_chunk_files()` exports completed utterances as temp WAV files
-7. Chunks below RMS threshold or shorter than ~0.5s are discarded (noise filter)
+6. `get_new_chunk_files()` exports pending WAV ranges. A completed utterance or 30 seconds of pending audio is eligible for export.
+7. Live inference skips low-energy chunks. It also skips chunks shorter than one second unless they end at a gap in packet delivery. Forced flush exports pending audio of any length, and the full recorded WAV remains available for batch transcription and preview.
+
+The sink keeps frame positions and timing for each user. Live chunks, previews, and flushes copy WAV frames in bounded blocks, even when a user records for a long time without a speech pause. A gap in packet delivery starts a new timing anchor so recorded speech keeps its wall-clock position.
 
 ### LiveTranscriptBuffer
 
@@ -213,7 +215,6 @@ When changing `discord.py`, `discord-ext-voice-recv`, or `davey`, record the can
 
 ## Known Issues and Limitations
 
-- Live audio uses in-memory PCM buffers. The normal utterance path releases processed samples, but a long stretch without a completed utterance can still increase memory use. [Issue #3](https://github.com/1kgofpastaeveryday/tldv-discordot/issues/3)
 - Voice receive relies on private APIs. Follow the audio dependency checks above on each upgrade. [Issue #6](https://github.com/1kgofpastaeveryday/tldv-discordot/issues/6)
 
 When a pull request resolves a reviewed issue, update this section with the current behavior or remove the resolved item in the same change. [CODE_REVIEW.md](CODE_REVIEW.md) describes the historical review at its listed commit.
