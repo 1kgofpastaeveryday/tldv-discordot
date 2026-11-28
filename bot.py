@@ -523,38 +523,25 @@ def create_bot() -> commands.Bot:
             # stop_loop=False so live transcription continues after the cut.
             await session.flush_live_transcript()
 
-            # Use live buffer if available, otherwise fall back to cut+transcribe
-            used_live_path = len(session.transcript) > 0
-            if used_live_path:
-                transcript_text = session.transcript.get_text()
+            # Rotate the segment before any delivery so new audio stays in the new sink.
+            wav_files, seg_start, seg_end = session.cut()
+            if len(session.transcript) > 0:
+                transcript_text = session.transcript.get_text(seg_start - session.start_time)
                 participants = session.transcript.get_participants()
-                seg_start = session.segment_start_time
-                seg_end = time.time()
+                session.transcript.clear()
             else:
-                wav_files, seg_start, seg_end = session.cut()
                 if not wav_files:
                     await interaction.followup.send("音声データがなかったよ。")
                     return
                 all_segments, participants = await transcribe_wavs(bot, guild_id, wav_files, session.initial_prompt)
                 transcript_text = build_transcript(all_segments)
-                for wav_path in wav_files.values():
-                    try:
-                        os.remove(wav_path)
-                    except OSError:
-                        pass
-                    wav_dir = os.path.dirname(wav_path)
-                    if os.path.isdir(wav_dir) and not os.listdir(wav_dir):
-                        shutil.rmtree(wav_dir, ignore_errors=True)
 
             transcript_path = save_transcript(
-                guild_id, session.start_time, f"cut_{int(seg_start)}", transcript_text,
+                guild_id, session.start_time, f"cut_{int(seg_start * 1_000_000)}", transcript_text,
             )
 
-            call_time_str = format_datetime(seg_start)
-            await send_to_katala(interaction.channel, transcript_text, call_time_str, session.channel.name, interaction.user, guild_id=guild_id)
-
-            # Store in log as already sent
-            storage.add_session(
+            # Keep a retryable transcript if Discord delivery fails.
+            entry = storage.add_session(
                 guild_id=guild_id,
                 channel_name=session.channel.name,
                 text_channel_id=session.text_channel_id,
@@ -563,17 +550,16 @@ def create_bot() -> commands.Bot:
                 end_time=seg_end,
                 participants=participants,
             )
-            unsent = storage.get_unsent_sessions(guild_id)
-            if unsent:
-                last_sid = unsent[-1][0]
-                storage.mark_sent(last_sid)
+            for wav_path in wav_files.values():
+                try:
+                    os.remove(wav_path)
+                    os.rmdir(os.path.dirname(wav_path))
+                except OSError:
+                    pass
 
-            # Clear live buffer first, then cut a fresh segment.
-            # Cleanup old dirs AFTER cut so we don't delete the active segment.
-            session.transcript.clear()
-            if used_live_path:
-                session.cut()
-            _cleanup_segment_dirs(guild_id, session.start_time)
+            call_time_str = format_datetime(seg_start)
+            await send_to_katala(interaction.channel, transcript_text, call_time_str, session.channel.name, interaction.user, guild_id=guild_id)
+            storage.mark_sent(entry["id"])
 
             await interaction.followup.send("✅ 送信完了！録音は継続中。")
             return
